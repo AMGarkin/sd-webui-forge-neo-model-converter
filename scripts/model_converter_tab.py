@@ -123,7 +123,7 @@ def build_tab():
                 with gr.Row():
                     start = gr.Button("Quantize model", variant="primary", scale=4, min_width=180)
                     cancel = gr.Button("Cancel", scale=1, min_width=90)
-                progress = gr.HTML(value=progress_html(show_status=False))
+                progress = gr.HTML(value=progress_html(show_status=False), elem_id="model_converter_progress")
                 status = gr.Textbox(label="Status", value="Ready", lines=1, max_lines=2, interactive=False)
                 result = gr.Textbox(label="Result", lines=2, interactive=False)
         state = gr.State("")
@@ -345,17 +345,24 @@ def build_tab():
         def download_report(job_id):
             try:
                 snapshot = jobs.snapshot(job_id)
-                if snapshot["done"] and snapshot["report"] is not None:
-                    data = json.dumps(snapshot["report"], indent=2).encode("utf-8")
-                    path = save_bytes_to_cache(data, "model-converter-report.json", report_file.GRADIO_CACHE)
-                    return gr.update(value=path, visible=True)
-            except (OSError, ValueError, KeyError) as error:
+            except KeyError:
+                message = ("No conversion report is available in this session. "
+                           "If you just updated or restarted Forge, refresh this page and try again.")
+                log_console("Warning", message)
+                gr.Warning(message)
+                return gr.skip()
+            if not snapshot["done"] or snapshot["report"] is None:
+                gr.Warning("The conversion report is unavailable.")
+                return gr.skip()
+            try:
+                data = json.dumps(snapshot["report"], indent=2).encode("utf-8")
+                path = save_bytes_to_cache(data, "model-converter-report.json", report_file.GRADIO_CACHE)
+                return gr.update(value=path, visible=True)
+            except (OSError, ValueError) as error:
                 message = "Could not prepare the JSON report: " + exception_message(error)
                 log_console("Error", message)
                 gr.Warning(message)
                 return gr.skip()
-            gr.Warning("The conversion report is unavailable.")
-            return gr.skip()
 
         inputs = [folder, source, output, format, device, profile, save_report, state,
                   precision_policy, first_blocks, last_blocks, preserve_patterns, layer_rules, pruned_protection,

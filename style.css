@@ -1,0 +1,8 @@
+/* Gradio 4.40 fades and resizes HTML outputs while timer requests are pending. */
+#model_converter_progress > div.pending {
+    opacity: 1;
+}
+
+#model_converter_progress > div > .prose.min {
+    min-height: 0;
+}

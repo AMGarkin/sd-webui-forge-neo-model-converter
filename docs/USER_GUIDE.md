@@ -507,6 +507,9 @@ of layer choices. The same checks run automatically during conversion.
 available as a download. It includes per-layer formats, preservation reasons,
 resolved settings, metrics, retentions and validation details.
 
+After updating the extension and restarting Forge, refresh any open Forge tabs.
+An older page can send a button click to a different action on the restarted server.
+
 The Status field shows disk flushing, validation and cleanup as separate steps.
 Conversion reaches 100% after the worker has finished and temporary cleanup is
 complete.
