@@ -271,7 +271,8 @@ missing APIs and invalid output fail rather than changing format/device/budget.
 
 Default **Detect model profile (otherwise universal)** uses an audited signature
 or Universal. Native signatures include canonical MOSS SFT, FLUX.1, FLUX.2/Klein,
-Z-Image, Anima and Qwen3; Qwen3-VL signatures select the Qwen VLM policy.
+Z-Image, Anima, Qwen3 and SenseNova 8B MoT. Qwen3-VL signatures select the Qwen
+VLM policy.
 FLUX.2/Klein with W4A8/W6A8 selects include-MLP; other formats use the BFL policy.
 A manual policy takes priority.
 
@@ -280,6 +281,24 @@ at least 64. Validated native policies allow dimensions from 8. Default protecti
 preserve lookup tables, sensitive names, biases, buffers, convolutions and incompatible
 shapes. Names/shapes are heuristics, not proof of module type. Preserved tensors
 keep values/dtypes; metadata is retained subject to canonical layout adaptations.
+
+**SenseNova-U1.6 8B MoT (Native rules)** detects the original sharded source and
+the published BF16 checkpoints from SenseNova Native and Comfy-Org. Keep **Enable
+layer protections** and **Model-specific layer protection** on to select only
+the 588 attention and MLP weights in both Native recipes. The output head,
+embeddings and other tensors retain source precision. Use **INT8 ConvRot** with
+fixed group 256 for the Native INT8 layer and rotation settings, or **FP8 E4M3FN**
+for the same layer selection with this converter's standard FP8 exporter.
+Compatible U1.5 8B MoT checkpoints share the same tensor signature and also
+select this policy. [Source and verification details](HF_LAYOUT_SOURCES.md#sensenova-u16-8b-mot)
+
+The Forge Neo engine policies cover Iris 3B, Idol's denoiser, P-JiT 21K, PAN2
+and its standalone text encoder, and Ming-Image Design. Iris-Z uses the
+existing FLUX.2 policies. For P-JiT 21K **INT8 ConvRot**, enable **Dynamic ConvRot
+groups** and set **ConvRot group size** to **64** to reproduce the reference
+layer selection and rotation groups. For Iris Depth, select the `nynxz` BF16
+repack. The Iris-Z Forge Neo engine supports the Small variant.
+[Engine sources and verification details](HF_LAYOUT_SOURCES.md#forge-neo-model-engines)
 
 ### Protection controls
 
@@ -482,10 +501,15 @@ Retained HF sources are separate from temporary cleanup.
 
 ## Diagnostics and troubleshooting
 
-**Diagnostic details → Preview conversion** shows layer choices, preservation
-reasons and estimated size. The same checks run automatically on conversion;
-preview is optional. **Conversion details / preview** includes resolved settings,
-versions, per-layer formats, final metrics, retentions/fallbacks and validation levels.
+**Diagnostic details → Preview conversion** shows the estimated size and a sample
+of layer choices. The same checks run automatically during conversion.
+**Prepare full JSON report** makes the complete preview or conversion report
+available as a download. It includes per-layer formats, preservation reasons,
+resolved settings, metrics, retentions and validation details.
+
+The Status field shows disk flushing, validation and cleanup as separate steps.
+Conversion reaches 100% after the worker has finished and temporary cleanup is
+complete.
 
 **Save detailed JSON report beside the checkpoint** retains details as
 `<output>.report.json`; default is off. Report publication is separate from the

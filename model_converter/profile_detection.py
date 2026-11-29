@@ -1,5 +1,6 @@
 """Recognize reference policies from component tensor namespaces."""
 
+from . import engine_profiles
 
 # These signatures identify policy families. Canonicalization and loader
 # validation have their own contracts.
@@ -60,8 +61,9 @@ DIFFUSION_SIGNATURES = {
 
 
 def detect_diffusion_profile(tensors):
-    keys = {key.removeprefix("model.diffusion_model.").removeprefix("diffusion_model.").removeprefix("net.")
-            for key in tensors}
+    normalized = {key.removeprefix("model.diffusion_model.").removeprefix("diffusion_model.").removeprefix("net."): spec
+                  for key, spec in tensors.items()}
+    keys = set(normalized)
     if {"model.blocks.0.self_attn.q.weight", "model.patch_embedding.weight"} <= keys:
         # Causal Wan stores the native transformer under model.*.
         keys = {key.removeprefix("model.") for key in keys}
@@ -70,6 +72,7 @@ def detect_diffusion_profile(tensors):
                 else "star:minimax_h3_image")
     matches = {profile for profile, signatures in DIFFUSION_SIGNATURES.items()
                if any(keys.issuperset(signature) for signature in signatures)}
+    matches.update(profile for profile in engine_profiles.PROFILES if engine_profiles.matches(profile, normalized))
     if "star:LTX-2.5" in matches:
         matches.discard("star:LTX-Video (All Versions)")
     if len(matches) > 1:

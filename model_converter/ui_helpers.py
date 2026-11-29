@@ -200,6 +200,22 @@ def status_text(snapshot=None):
     return snapshot.get("phase", "Starting conversion")
 
 
+def report_summary(report):
+    if not report:
+        return None
+    plan = report.get("plan", report)
+    preview = {key: report[key] for key in ("status", "counts", "validation", "output_bytes", "failure_stage") if key in report}
+    for key in ("policy_selection", "format_counts", "estimated_payload_bytes"):
+        if key in plan:
+            preview[key] = plan[key]
+    layers = plan.get("layers", [])
+    if layers:
+        preview["layer_count"] = len(layers)
+        preview["layer_sample"] = [{"name": layer["name"][:256], "action": layer["action"], "format": layer.get("format")}
+                                   for layer in layers[:12]]
+    return preview or {"details": "Prepare the full JSON report for details."}
+
+
 def summary(snapshot):
     if not snapshot.get("done"):
         return ""

@@ -6,7 +6,7 @@ from pathlib import Path
 from .formats import ROTATED_FORMATS
 from .profile_detection import detect_diffusion_profile, detect_text_profile
 from .reference_data import general_protection, ctq_filter
-from . import compact
+from . import compact, engine_profiles, sensenova
 
 
 PROFILE_INFO = {
@@ -23,8 +23,11 @@ PROFILE_INFO = {
                               "Convert main block attention and MLPs; preserve the LLM adapter, modulation and boundaries."),
     "qwen3-text-conservative-v1": ("Qwen3 text encoder",
                                    "Convert attention and MLP projections; preserve embeddings, norms and output heads."),
+    sensenova.PROFILE: ("SenseNova-U1.6 8B MoT (Native rules)",
+                       "Convert the 588 attention and MLP projections listed in the SenseNova Native FP8 and INT8 ConvRot recipes. Other tensors retain source precision."),
+    **{key: (rule.label, rule.description) for key, rule in engine_profiles.PROFILES.items()},
 }
-PROFILES = tuple(profile for profile in PROFILE_INFO if profile != compact.PROFILE)
+PROFILES = tuple(profile for profile in PROFILE_INFO if profile != compact.PROFILE and profile not in engine_profiles.PROFILES)
 
 
 def profile_description(profile):
@@ -66,7 +69,8 @@ def resolve_detected_profile(profile, format, repo=""):
 
 
 def detect_profile(tensors, format=None, *, config=None, repo=""):
-    profile = detect_native_profile(tensors)
+    profile = (engine_profiles.MING if engine_profiles.matches(engine_profiles.MING, tensors)
+               else detect_native_profile(tensors))
     if profile is None:
         profile = detect_diffusion_profile(tensors)
     if profile is None:
@@ -151,6 +155,10 @@ def select_profile(tensors, profile):
     if profile == compact.PROFILE:
         compact.validate_layout(tensors)
         return "", re.compile(r"(?:token_refiner\.)?blocks\.\d+\.(?:attn\.(?:qkv_proj|out_proj)|mlp\.fc[12])\.weight$")
+    if profile == sensenova.PROFILE:
+        if not sensenova.matches_layout(tensors):
+            raise ValueError("Expected a complete SenseNova 8B MoT layout with all 588 Native projections")
+        return "", sensenova.PROJECTIONS
     if profile == "moss-image-comfy-v1":
         required = json.loads(Path(__file__).with_name("moss_image_shapes.json").read_text(encoding="utf-8"))
         for index in range(42):
@@ -166,6 +174,7 @@ def select_profile(tensors, profile):
         return "", re.compile(r"layers\.\d+\.proj\.(?:qkv|o|ffn_up_gate|ffn_down)\.weight$")
     flux_pattern = r"(?:double_blocks\.\d+\.(?:img|txt)_(?:attn\.(?:qkv|proj)|mlp\.(?:0|2))|single_blocks\.\d+\.linear[12])\.weight$"
     if profile == "flux2-bfl-conservative-v1":
+        iris_roots = ("modality_in.",) if any(name.endswith(engine_profiles.IRIS_Z_ANCHOR) for name in tensors) else ()
         return recognized_layout(tensors, "FLUX.2 / Klein BFL", (
             "img_in.weight", "txt_in.weight", "double_blocks.0.img_attn.qkv.weight",
             "single_blocks.0.linear1.weight", "final_layer.linear.weight",
@@ -173,7 +182,7 @@ def select_profile(tensors, profile):
             "single_stream_modulation.lin.weight"), (
                 "img_in.", "txt_in.", "time_in.", "vector_in.", "guidance_in.",
                 "double_blocks.", "single_blocks.", "final_layer.", "pe_embedder.",
-                "double_stream_modulation_img.", "double_stream_modulation_txt.", "single_stream_modulation."), flux_pattern)
+                "double_stream_modulation_img.", "double_stream_modulation_txt.", "single_stream_modulation.", *iris_roots), flux_pattern)
     if profile == "z-image-conservative-v1":
         return recognized_layout(tensors, "Z-Image", (
             "x_embedder.weight", "cap_embedder.1.weight", "t_embedder.mlp.0.weight",

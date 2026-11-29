@@ -155,7 +155,7 @@ class Jobs:
                     if terminal == "cancelled" and code == 2:
                         job["status"] = "cancelled"
                     elif code == 0 and terminal == "result":
-                        job.update(status="completed", progress=1.0,
+                        job.update(status="completed",
                                    message="Conversion complete" if command == "convert" else "Preview ready")
                     else:
                         job["status"] = "failed"
@@ -171,6 +171,8 @@ class Jobs:
                 with self.lock:
                     job.update(status="failed", message=f"Could not monitor the conversion process: {error}")
             finally:
+                with self.lock:
+                    job["phase"] = "Cleaning temporary files"
                 process.stdout.close()
                 stderr.close()
                 try:
@@ -191,6 +193,7 @@ class Jobs:
                     job["warnings"] = warnings
                     job["elapsed"] = time.monotonic() - job["started"]
                     if job["status"] == "completed":
+                        job["progress"] = 1.0
                         report = job["report"] or {}
                         if command == "convert":
                             counts = report.get("counts", {})

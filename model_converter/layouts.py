@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import re
 
+from . import engine_profiles, sensenova
 from .io import SIZES, TensorReader, inspect
 from .sources import component_config
 
@@ -304,6 +305,15 @@ def canonicalize(tensors, config):
         return extended_layouts.yue2(tensors,config), {"adapter":"yue2-ar-nar", "status":"canonical diffusion/text bundle; separate component loader validation required"}
     if cls == "MiniMaxH3DiTModel" and "blocks.0.attn.qkv_proj.weight" in tensors:
         return extended_layouts.minimax_raw(tensors,config), {"adapter":"minimax-raw-qkv", "status":"original per-head interleave canonicalized; PDD schedule metadata is required for image variants"}
+    if sensenova.matches_layout(tensors):
+        return tensors, {"adapter": "sensenova-identity", "status": "audited SenseNova 8B MoT tensor namespace; full-model loading is unverified"}
+    if engine_profiles.matches(engine_profiles.MING, tensors):
+        return tensors, {"adapter": "ming-image", "status": "canonical Ming-Image transformer; full-model loading is unverified"}
+    for profile in engine_profiles.PROFILES:
+        if engine_profiles.matches(profile, tensors):
+            return tensors, {"adapter": profile + "-identity", "status": "audited component tensor namespace; full-model loading is unverified"}
+    if "pixel.s_embedder.proj.weight" in tensors and "depth_reducer.weight" in tensors:
+        raise ValueError("Original Iris 3B Depth requires a reducer conversion. Use the Forge-compatible nynxz/iris-3b depth BF16 checkpoint.")
     native_signatures = {
         "ace-step": ("genre_embedder.weight", "lyric_embs.weight", "final_layer.linear.weight"),
         "boogu": ("double_stream_layers.0.img_instruct_attn.processor.img_to_q.weight", "x_embedder.weight", "norm_out.linear_2.weight"),
@@ -350,7 +360,13 @@ def canonicalize(tensors, config):
                         "status": "canonical attention layout with separate source MLP matrices; full-model validation is separate"}
     # Canonical keys take precedence over config declarations and storage grouping.
     from .profiles import detect_native_profile, qwen3vl_identity
-    if detect_native_profile(tensors) or qwen3vl_identity(tensors):
+    native_profile = detect_native_profile(tensors)
+    if native_profile == "flux2-bfl-conservative-v1" and engine_profiles.IRIS_Z_ANCHOR in tensors:
+        layout = {"adapter": "iris-z-identity", "status": "canonical Iris-Z transformer; full-model loading is unverified"}
+        if tensors["img_in.weight"]["shape"][0] == 6144:
+            layout["warnings"] = ["Iris-Z Big requires the FLUX.2 Dev Mistral text encoder, which the audited Forge Neo Iris-Z extension does not load."]
+        return tensors, layout
+    if native_profile or qwen3vl_identity(tensors):
         return tensors, {"adapter": "canonical", "status": "recognized canonical key layout"}
     extended = {"HunyuanVideoTransformer3DModel": ("hunyuan-video", extended_layouts.hunyuan),
                 "HunyuanVideo15Transformer3DModel": ("hunyuan-video-1.5", extended_layouts.hunyuan),
@@ -446,8 +462,8 @@ def canonicalize(tensors, config):
         if family == "pixart" and "caption_projection.y_embedding" not in tensors:
             info["warnings"] = ["PixArt Diffusers omits y_embedder.y_embedding, an unused training/dropout buffer in the inspected target's eval mode. No replacement values are invented; strict full-network loading reports that missing buffer."]
         output = _mapped(tensors, mapping)
-        if family == "z_image" and cls == "DiffusionTransformer" and config.get("dim") and "all_patch_size" in config:
-            output["__ming_image__"] = {"shape":[0],"dtype":"F32","data_offsets":[0,0],"constant":[],"file":next(iter(tensors.values()))["file"]}
+        if family == "z_image" and (engine_profiles.is_ming_design(tensors)
+                                    or (cls == "DiffusionTransformer" and config.get("dim") and "all_patch_size" in config)):
             info["adapter"] = "ming-image"
         return output, info
     # Transformers text layouts already use the native Qwen/T5/CLIP namespace.
@@ -483,6 +499,8 @@ def inspect_canonical(source, *, detect=False):
         layout["dependencies"] = [str(handle)]
         layout["warnings"] = ["LTX-2 connector weights are included. text_embedding_projection is the companion text-encoder projection, retained in its canonical namespace; load it with the matching Gemma text component. Forge has no installed LTX audio/video implementation."]
     target_config = {}
+    if layout["adapter"] == "ming-image":
+        target_config["image_model"] = "ming_image"
     if config.get("_class_name") == "LTX2VideoTransformer3DModel":
         for key in ("in_channels", "cross_attention_dim", "attention_head_dim", "num_attention_heads", "caption_channels", "num_layers", "audio_in_channels", "audio_cross_attention_dim", "audio_attention_head_dim", "audio_num_attention_heads", "vae_scale_factors", "timestep_scale_multiplier", "rope_type"):
             if key in config:

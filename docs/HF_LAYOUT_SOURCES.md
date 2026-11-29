@@ -1,5 +1,45 @@
 # Additional HF/Diffusers layout sources
 
+## Forge Neo model engines
+
+The following policies were checked against public safetensors headers and the
+engine source. Header checks and conversion plans cover tensor selection and
+storage shapes. Full checkpoint loading and generation were not exercised.
+
+| Model | Source and policy decision |
+| --- | --- |
+| Iris 3B | Base, Turbo and full Upscaler from [Speridlabs](https://huggingface.co/speridlabs/iris-3b/tree/adc05b909fb05d4276d26aae5a52b36406b2ef26) and the unquantized Base/Depth from [nynxz](https://huggingface.co/nynxz/iris-3b/tree/1a49f7b495f1a99e41a898d94caccbcf74d8414c) use the 639-tensor Iris layout. The policy selects the same 276 names as the nynxz INT8 reference. Its INT8 release pads the trunk SwiGLU width from 6826 to 6912. The converter retains 32 incompatible down projections in source precision for ConvRot and leaves the original width intact. The original Depth file has an additional input channel and a separate output reducer. The nynxz BF16 Depth repack folds these changes into the normal layout and supplies the `iris_task=depth` marker used by the [Iris engine](https://github.com/eduardoabreu81/iris-3b-forge-neo/tree/28bd0ed2226085ba89a453c5481cd6212634aab6). |
+| Iris-Z | Both sharded variants from [Speridlabs](https://huggingface.co/speridlabs/iris-z/tree/5d35ec0d3ebd55b7438cdaed93457a7231d6711f) retain the FLUX.2 layout with an extra `modality_in` embedding. Reuse the FLUX.2 profiles and keep that lookup in source precision. The existing profiles protect the 16 double-stream text-attention matrices that [Eddie's 112-layer Small build](https://huggingface.co/eduardoabreu81/iris-z-small-quantized/tree/1ab564894bff3ce695e47291bb7c2ed1f5f7b175) quantizes. Small is Klein 9B-based. Big is Dev-based and requires the Mistral encoder that the [Iris-Z engine](https://github.com/eduardoabreu81/iris-z-forge-neo/tree/20ad92044fb6a0d9b24d2e0b6b1c45709c5b3989) cannot load. |
+| Idol | [Speridlabs](https://huggingface.co/speridlabs/idol/tree/2731c2291fc65a797c5cb627a5e5526fc1490902) and [Comfy-Org](https://huggingface.co/Comfy-Org/Idol/tree/e907d8dca6c465735eaf4ce9b3a3c2c6401d5705) denoiser shapes match for 559 keys. The SDK additionally stores `pos_pe`, which the [Idol engine](https://github.com/eduardoabreu81/idol-forge-neo/tree/b994b19715c3b95d2e97c5727c9bf93a3161c083) discards and rebuilds. The conservative policy covers 96 main-block attention and MLP matrices. Decoders, vision encoder and background removal are separate components. |
+| P-JiT 21K | [Linum AI](https://huggingface.co/Linum-AI/pjit-21k/tree/251725ad9a0618f0a4ba3cdf4a488d35312be352) and the [ComfyUI repack](https://huggingface.co/PedroMarinhoDev/P-JiT-21K-ComfyUI/tree/d7739edec30f3e0ad816311fb5b9e68321cc7ecd) share 538 tensor names and shapes. Dynamic ConvRot with minimum 64 matches all 156 INT8 assignments, 130 at group 64 and 26 at 256. The [P-JiT engine](https://github.com/eduardoabreu81/pjit-21k-forge-neo/tree/87e70632c01b1e82141491b1a022d51046497a19) reads text and timestep input widths from raw projection shapes. Those projections stay unquantized in the profile. |
+| PAN2 | The [IFM shards](https://huggingface.co/IFM/PAN2/tree/82f54c6cea3e20a9c451b61d7360016e5970503d) and [Comfy-Org BF16](https://huggingface.co/Comfy-Org/PAN2/tree/a97db318eab044a42abba9841b16b308078c6db2) share all 1,418 transformer tensor names and shapes. The transformer policy selects the same 528 matrices as the INT8 release with the standard group 256. It retains the timestep MLP and original modulation width used by the [PAN2 engine](https://github.com/eduardoabreu81/pan2-forge-neo/tree/49bf829ea341e61059779e1a445e06d262ae49b4). The Comfy-Org INT8 file also folds timestep conditioning into `adaln_t_table` and narrower modulation weights. The separate IFM text-only Qwen3.5 9B policy matches the 200 quantized language-block projections in the Comfy-Org VLM reference. |
+| Ming-Image 0.1 Design | The [original transformer](https://huggingface.co/inclusionAI/Ming-Image-0.1-Design/tree/c57c49689d12ef7d4e24a170014f1dc43d3ce258) and [Comfy-Org BF16](https://huggingface.co/Comfy-Org/Ming-Image/tree/a9c56d4ca8f91013ed55b698fa43197856769a39) have 519 split-layout tensors. The existing lazy Z-Image mapping produces the 451 fused names and shapes of the INT8 reference, with the 202 quantized matrices in the same locations. Metadata identifies `ming_image` to the [ComfyUI detector](https://github.com/Comfy-Org/ComfyUI/blob/3b4c0b0e457cf0a51cf3038e0a6750d8f96ce251/comfy/model_detection.py) used by [Project Invisible Ming Image](https://github.com/mishrasiddharth08/Project-Invisible-Ming-Image/tree/a1a59158bf68a6366932b78c394edd83bd374f1e). The reference also stores optional attention backend records. Use the released Ling encoder and VAE. The Ling encoder has separate original components and its INT8 reference includes rank-3 expert banks. |
+
+## SenseNova U1.6 8B MoT
+
+The original `sensenova/SenseNova-U1.6-8B-MoT` at
+`e90ed88a9645ce5a416f70c1322103db70377dfe`, the consolidated SenseNova Native BF16
+at `9b9c8ff526211695daa654342a566c945a1e7b10`, and the Comfy-Org BF16 at
+`1945bcc8fbd56b9ed09aee3e207ea269ad64858d` share all 1,116 tensor names, shapes
+and dtypes. The adapter retains those keys. The U1.5 8B MoT headers have the
+same names and shapes, so this signature identifies the layout rather than a
+specific release of the weights.
+
+Both Native JSONs list the same 14 projections per block across 42 blocks. The
+INT8 JSON specifies rotation group 256 throughout. The profile implements that
+shared layer selection with the existing model-protection control. Export
+format, rotation settings and user precision rules remain configurable. Native
+FP8 uses per-output-channel scales. The converter writes its standard scalar
+FP8 scale and ComfyUI metadata. The Comfy-Org INT8 release additionally quantizes
+the language model head and token embedding. The profile preserves both as in
+the Native recipes. This evidence covers layout and selection. Full-model
+loading and generation remain unverified.
+
+[Native FP8 recipe](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/blob/9b9c8ff526211695daa654342a566c945a1e7b10/SenseNova-U1.6-FP8-E4M3FN-W8A8.quantization_config.json) ·
+[Native INT8 recipe](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/blob/9b9c8ff526211695daa654342a566c945a1e7b10/SenseNova-U1.6-INT8-ConvRot-W8A8.quantization_config.json) ·
+[SenseNova Native license](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-Native/blob/9b9c8ff526211695daa654342a566c945a1e7b10/LICENSE) ·
+[Comfy-Org checkpoints](https://huggingface.co/Comfy-Org/SenseNova-U1/tree/1945bcc8fbd56b9ed09aee3e207ea269ad64858d/checkpoints)
+
 ## Fibo 2.0 and RMBG-3.0 (2026-11-27)
 
 The original `briaai/Fibo-2.0-dev` (`b01e5a34a0a9540c65f585c2c281535deabac16d`),

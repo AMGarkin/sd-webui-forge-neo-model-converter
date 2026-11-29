@@ -336,7 +336,7 @@ def _plan_layers(request, tensors, references, native):
     return entries, estimate, precision
 
 
-def validate_output(path, conversion_plan):
+def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambda event: None):
     import torch
     from safetensors import safe_open
     header, metadata = read_header(path)
@@ -346,8 +346,16 @@ def validate_output(path, conversion_plan):
     with safe_open(path, framework="pt", device="cpu") as standard_reader:
         if set(standard_reader.keys()) != set(header):
             raise ValueError("Safetensors parser disagrees with output keys")
+    layers = conversion_plan["layers"]
+    last_update = 0.
     with TensorReader(path) as reader:
-        for entry in conversion_plan["layers"]:
+        for index, entry in enumerate(layers):
+            cancelled()
+            now = time.monotonic()
+            if now - last_update >= .5:
+                emit({"event": "progress", "phase": f"Validating checkpoint ({index}/{len(layers)} tensors)",
+                      "fraction": .97 + .02 * index / len(layers)})
+                last_update = now
             name, shape = entry["name"], entry["shape"]
             expected.add(name)
             if entry["action"] in ("preserve", "cast"):
@@ -403,6 +411,7 @@ def convert(request, emit=lambda event: None, cancelled=lambda: None, work_dir=N
                 emit(event)
             report = _convert_local(prepared, progress, cancelled, work_dir, defer_report=True)
             try:
+                emit({"event": "progress", "phase": "Finishing source cache cleanup", "fraction": .99})
                 report["source_cleanup"] = acquisition.cleanup_success()
             except Exception as error:
                 report["status"] = "failed"
@@ -412,6 +421,7 @@ def convert(request, emit=lambda event: None, cancelled=lambda: None, work_dir=N
                 raise failure from None
             if prepared.save_report:
                 try:
+                    emit({"event": "progress", "phase": "Saving JSON report", "fraction": .99})
                     _publish_report(report, work_dir)
                 except Exception as error:
                     report.update(status="failed", failure_stage="report_publication")
@@ -544,7 +554,7 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
             if (stat.st_size, stat.st_mtime_ns) != expected:
                 raise ValueError("Source changed during conversion")
         stage = "validate_and_publish"
-        writer.finish(lambda path: validate_output(path, conversion_plan), cancelled, emit)
+        writer.finish(lambda path: validate_output(path, conversion_plan, cancelled=cancelled, emit=emit), cancelled, emit)
     except Exception as error:
         report["status"] = "failed_or_cancelled"
         report["counts"] = {action: sum(e["action"] == action for e in report["layers"])
@@ -576,6 +586,7 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
         "improved_objective_layers": sum(e["final_objective"] < e["balanced_objective"] for e in optimized)}
     if not request.save_report or defer_report:
         return report
+    emit({"event": "progress", "phase": "Saving JSON report", "fraction": .99})
     return _publish_report(report, work_dir)
 
 

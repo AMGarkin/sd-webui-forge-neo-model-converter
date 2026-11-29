@@ -1,10 +1,11 @@
 """Forge Neo model discovery and a simple conversion interface."""
 
-import time
+import json
 from copy import copy
 from pathlib import Path
 
 import gradio as gr
+from gradio.processing_utils import save_bytes_to_cache
 from modules import script_callbacks
 from modules.paths_internal import models_path, script_path
 from modules.ui_components import ToolButton
@@ -25,7 +26,8 @@ from model_converter.io import inspect
 from model_converter.layouts import inspect_canonical
 from model_converter.huggingface import inventory as hf_inventory, provenance
 from model_converter.ui_helpers import (FORMAT_CHOICES, discover_models, model_folders, files_in_folder,
-                                        choice_value, selected_model_source, output_path, hf_output_path, progress_html, status_text, summary)
+                                        choice_value, selected_model_source, output_path, hf_output_path, progress_html,
+                                        report_summary, status_text, summary)
 
 
 jobs = Jobs()
@@ -210,11 +212,14 @@ def build_tab():
                         "Saved defaults apply after restarting the UI.")
         with gr.Accordion("Diagnostic details", open=False):
             preview = gr.Button("Preview conversion (optional)")
-            gr.Markdown("Preview shows which weights will be converted and the estimated file size. "
-                        "The same checks run automatically when you quantize; preview is not required. "
+            gr.Markdown("Preview shows the estimated file size and example layer choices. "
+                        "Prepare the full JSON report to inspect every layer. "
                         "Time remaining is an estimate and includes writing and validation.")
             diagnostics = gr.Textbox(label="Technical details", lines=5, interactive=False)
-            report = gr.JSON(label="Conversion details / preview")
+            report = gr.JSON(label="Conversion summary / preview")
+            prepare_report = gr.Button("Prepare full JSON report", interactive=False)
+            report_file = gr.File(label="Full JSON report", interactive=False, visible=False)
+        poll = gr.Timer(0.75, active=False)
 
         saved_components = [source_kind, hf_keep, format, optimization_mode, output, device,
                             convrot_group_size, dynamic_convrot, optimization_optimizer, optimization_speed,
@@ -258,8 +263,9 @@ def build_tab():
                 if active and not active["done"]:
                     message = "A conversion is already running. Cancel it or wait for it to finish."
                     log_console("Warning", message)
-                    return (previous, progress_html(active, show_status=False), message, "", active["report"],
-                            gr.update(interactive=False), gr.update(interactive=False), status_text(active))
+                    return (previous, progress_html(active, show_status=False), message, gr.skip(), gr.skip(),
+                            gr.update(interactive=False), gr.update(interactive=False), status_text(active),
+                            gr.update(active=True), gr.skip(), gr.skip())
                 jobs.release(previous)
             launch_attempted = False
             try:
@@ -314,26 +320,42 @@ def build_tab():
                 # Gradio 4.40 prints tracebacks even for gr.Error. Return a UI
                 # failure state for expected input/startup errors instead.
                 return ("", progress_html({"status": "failed", "done": True, "message": message}, show_status=False),
-                        message, "", None, gr.update(interactive=True), gr.update(interactive=True), "Could not start conversion")
+                        message, "", None, gr.update(interactive=True), gr.update(interactive=True), "Could not start conversion",
+                        gr.update(active=False), gr.update(interactive=False), gr.update(value=None, visible=False))
             return (job_id, progress_html({"phase": "Starting conversion", "status": "running"}, show_status=False), "", "", None,
-                    gr.update(interactive=False), gr.update(interactive=False), "Starting conversion")
+                    gr.update(interactive=False), gr.update(interactive=False), "Starting conversion",
+                    gr.update(active=True), gr.update(interactive=False), gr.update(value=None, visible=False))
 
         def monitor(job_id):
-            while job_id:
-                try:
-                    snapshot = jobs.snapshot(job_id)
-                except KeyError:
-                    break
-                details = snapshot.get("diagnostics", "")
-                if snapshot.get("exit_code"):
-                    details = f"Process exit code: {snapshot['exit_code']}\n" + details
-                yield (progress_html(snapshot, show_status=False), summary(snapshot), details, snapshot["report"],
-                       gr.update(interactive=snapshot["done"]), gr.update(interactive=snapshot["done"]), status_text(snapshot))
-                if snapshot["done"]:
-                    return
-                time.sleep(0.3)
-            # Gradio 4.40 clears outputs if the monitor ends before its first yield.
-            yield (gr.skip(),) * len(monitor_outputs)
+            try:
+                snapshot = jobs.snapshot(job_id)
+            except KeyError:
+                return {poll: gr.update(active=False)}
+            progress_view = progress_html(snapshot, show_status=False)
+            if not snapshot["done"]:
+                return {progress: progress_view, status: status_text(snapshot)}
+            details = snapshot.get("diagnostics", "")
+            if snapshot.get("exit_code"):
+                details = f"Process exit code: {snapshot['exit_code']}\n" + details
+            return {progress: progress_view, result: summary(snapshot), diagnostics: details,
+                    report: report_summary(snapshot["report"]), start: gr.update(interactive=True),
+                    preview: gr.update(interactive=True), status: status_text(snapshot), poll: gr.update(active=False),
+                    prepare_report: gr.update(interactive=bool(snapshot["report"]))}
+
+        def download_report(job_id):
+            try:
+                snapshot = jobs.snapshot(job_id)
+                if snapshot["done"] and snapshot["report"] is not None:
+                    data = json.dumps(snapshot["report"], indent=2).encode("utf-8")
+                    path = save_bytes_to_cache(data, "model-converter-report.json", report_file.GRADIO_CACHE)
+                    return gr.update(value=path, visible=True)
+            except (OSError, ValueError, KeyError) as error:
+                message = "Could not prepare the JSON report: " + exception_message(error)
+                log_console("Error", message)
+                gr.Warning(message)
+                return gr.skip()
+            gr.Warning("The conversion report is unavailable.")
+            return gr.skip()
 
         inputs = [folder, source, output, format, device, profile, save_report, state,
                   precision_policy, first_blocks, last_blocks, preserve_patterns, layer_rules, pruned_protection,
@@ -341,10 +363,12 @@ def build_tab():
                   hf_component, hf_set, hf_keep, hf_catalog, protect_layers, convrot_group_size, dynamic_convrot,
                   optimization_mode, optimization_optimizer, optimization_speed, optimization_steps, optimization_seed,
                   optimization_early_stop, optimization_patience, optimization_min_gain]
-        monitor_outputs = [progress, result, diagnostics, report, start, preview, status]
+        monitor_outputs = [progress, result, diagnostics, report, start, preview, status, poll, prepare_report, report_file]
         for button, command in ((preview, "plan"), (start, "convert")):
-            button.click(lambda *args, cmd=command: launch(*args, command=cmd), inputs, [state, *monitor_outputs], queue=False).then(
-                             monitor, state, monitor_outputs, concurrency_limit=None)
+            button.click(lambda *args, cmd=command: launch(*args, command=cmd), inputs, [state, *monitor_outputs],
+                         queue=False, show_progress="hidden")
+        poll.tick(monitor, state, monitor_outputs, queue=False, show_progress="hidden")
+        prepare_report.click(download_report, state, report_file, queue=False, show_progress="hidden")
 
         def stop(job_id):
             if job_id:

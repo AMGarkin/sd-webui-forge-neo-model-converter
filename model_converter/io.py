@@ -211,6 +211,7 @@ class StreamWriter:
                 target.write(chunk)
                 copied += len(chunk)
                 emit({"event": "progress", "phase": "Writing checkpoint", "fraction": 0.85 + 0.12 * copied / max(total, 1)})
+            emit({"event": "progress", "phase": "Flushing checkpoint to disk", "fraction": 0.97})
             target.flush()
             os.fsync(target.fileno())
         emit({"event": "progress", "phase": "Validating checkpoint", "fraction": 0.97})

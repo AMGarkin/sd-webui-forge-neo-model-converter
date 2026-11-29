@@ -5,7 +5,7 @@ import re
 from .catalog import CatalogProfile
 from .formats import FORMATS
 from .reference_data import ctq_data, ctq_filter, TOOLS_SOURCE, TOOLS_COMMIT
-from . import compact
+from . import compact, engine_profiles, sensenova
 
 
 # Map architecture families, never similarly named but unrelated components.
@@ -16,6 +16,7 @@ NATIVE_REFERENCES = {
     "z-image-conservative-v1": ("Z-Image", ("zimage", "zimage_refiner")),
     "anima-conservative-v1": ("Anima", ("anima",)),
     "qwen3-text-conservative-v1": ("Text-Encoder", ("generic_text",)),
+    sensenova.PROFILE: (None, ()),
 }
 STAR_FILTERS = {
     "Anima": ("anima",), "Boogu-Image": ("boogu",), "Chroma": ("distillation_large",),
@@ -65,6 +66,9 @@ class ReferenceProtection:
             ctq_filter(filter_name)  # Reject an unknown choice, never fall back.
             filters = (filter_name,)
             star_name = CTQ_STARS.get(filter_name)
+        elif profile in engine_profiles.PROFILES:
+            if tensors and not engine_profiles.matches(profile, tensors):
+                raise ValueError(f"Input does not match the {engine_profiles.PROFILES[profile].label} layout")
         elif profile != "universal" and not self.compact:
             raise ValueError(f"Unsupported model profile: {profile}")
         self.star = CatalogProfile("star:" + star_name, pruned) if star_name else None
@@ -102,6 +106,10 @@ class ReferenceProtection:
             return []
         if self.compact:
             return [] if name in compact.FORMATS else ["MiniMax Compact preserves tensors outside its 208-matrix precision map"]
+        if self.profile == sensenova.PROFILE:
+            return [] if sensenova.PROJECTIONS.fullmatch(name) else ["SenseNova Native preserves tensors outside its 588 projections"]
+        if rule := engine_profiles.PROFILES.get(self.profile):
+            return [] if re.fullmatch(rule.projections, name) else [f"{rule.label} preserves tensors outside its projection selection"]
         reasons = []
         if self.star:
             reason = self.star.protection(name, format)
@@ -189,7 +197,9 @@ class ReferenceProtection:
             notes.append("CTQ protected-dtype hints retain original source precision; no implicit precision casting is applied.")
         if not self.native and (self.filters or self.star):
             notes.append("Reference protections apply to the selected family. Full-model compatibility requires separate verification.")
-        if self.native and self.protect_model:
+        if self.profile == sensenova.PROFILE and self.protect_model:
+            notes.append("SenseNova Native layer selection follows the shared FP8 and INT8 ConvRot projection list. The selected export format and precision controls still apply.")
+        elif self.native and self.protect_model:
             notes.append("Native signatures validate the layout; linear selection uses protection rules, without a projection-name allowlist.")
         return notes
 
