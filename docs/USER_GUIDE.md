@@ -265,6 +265,103 @@ include reasons. Aggregate counts are per-layer/reason entries, not failed-layer
 counts; some tiles can retain Balanced while the layer improves overall. OOM,
 missing APIs and invalid output fail rather than changing format/device/budget.
 
+### GPTQ for text encoders
+
+Choose a quantized **Output format** and **GPTQ (calibrated)** in the Model
+Converter tab. Supported formats are FP8 E4M3FN, FP8 E5M2, INT8, INT8 ConvRot,
+W4A8 ConvRot, W6A8 ConvRot, INT4 ConvRot (W4A4), NVFP4 and MXFP8. BF16, FP16
+and Original precision use Standard.
+
+1. In Forge, select the original standalone encoder under **VAE / Text Encoder**.
+   Forge uses this selection to run the workflow's text conditioning.
+2. In the converter, click **Use Forge encoder as source**. This sets **Source
+   model file** to the weights to convert. If Forge has several original
+   encoders selected, choose the one to convert manually under **Local disk**.
+3. Keep **Built-in image prompts** to calibrate offline with 32 examples.
+   Choose **Hugging Face dataset** to use text from a public dataset with a
+   Data Studio preview. The field starts with the
+   [Prompts-for-txt-image dataset](https://huggingface.co/datasets/UnfilteredAI/Prompts-for-txt-image).
+   Paste a dataset ID or URL to change it. A Data Studio URL can pick a split.
+   Add `?column=NAME` if automatic text-column selection is ambiguous.
+   The capture uses up to 32 excerpts. General text corpora and image prompts
+   provide different calibration inputs. Choose **My prompts** to enter your
+   own examples, one per line.
+4. Click **Capture activations**, then preview or start conversion. Forge
+   loads the selected workflow if needed and runs its normal text conditioning.
+   Each capture writes a new safetensors file under `models/ModelConverterCalibration`
+   and fills the activation path. A large encoder can produce a multi-gigabyte
+   capture. To reuse an existing file, paste its path under **Reuse a
+   captured activation file**.
+
+Each selected linear matrix needs captured inputs. The preview reports
+missing projections by name. Capture them on a workflow that exercises
+them, or explicitly preserve them with the layer policy. This matters for
+unused multimodal branches, alternative heads and host-specific weight
+remapping. For a different runtime, use
+`model_converter.capture.capture_activations(source, output, modules, batches, forward)`.
+Pass a mapping from the canonical source weight names to the loaded PyTorch
+linear modules and a callable that runs real conditioning on each batch.
+The capture verifies the loaded weights and binds the artifact to the
+original source file or shard set. Reuse the same artifact across formats and
+layer policies for that source when it covers every selected projection.
+
+GPTQ keeps each format's Balanced scales and packed layout. ConvRot uses
+the same rotation for calibration inputs and weight rounding. The worker
+decodes each candidate to audit layer-output MSE on the original captured
+inputs and keeps Balanced where the candidate fails to improve that metric.
+W4A8 and W6A8 use this converter's symmetric grouped grids. The scope of
+automatic capture depends on what the loaded Forge conditioning workflow
+exposes. A successful export adds structural validation. Check the target
+loader for the model's particular architecture. For large input widths, the
+dense covariance and its factorization can exceed available VRAM. A CPU
+conversion is also available.
+
+On the tested Forge Neo and ComfyUI revisions the default CLIP-L loaders
+reject packed NVFP4 weights. A calibration run does not change the host's
+loader contract. Use a quantization-aware CLIP workflow for this layout.
+
+For the JSON worker, set `"format"` to a supported quantized format,
+`"optimization_mode": "gptq"`, and `"calibration"` to the activation file path.
+
+### Experimental GPTQ pilot for Z-Image
+
+Run this from the converter directory with an existing Python environment
+that provides PyTorch, Safetensors, Comfy Kitchen and Transformers with
+Qwen3 support. Pass the local BF16 Qwen3 4B encoder as a standalone
+`.safetensors` file or a Hugging Face shard index. Use the Z-Image tokenizer
+directory from the model repository or from the Forge install.
+
+```powershell
+& $python -m model_converter.qwen3_gptq_pilot $source `
+    --tokenizer $tokenizer `
+    --prompts examples/zimage-gptq-prompts.json `
+    --device cuda
+```
+
+Progress goes to stderr and the JSON report goes to stdout. Use
+`--output outputs/qwen3-4b-gptq-pilot.safetensors` with an existing output
+directory to save a standalone test encoder. The default calibrates the
+query projection at block 0, the attention output projection at block 17,
+and the MLP down projection at block 34. All other tensors are copied
+in BF16. A saved file is close in size to the original BF16 encoder.
+
+Add `--full` to quantize all 252 attention and MLP projections in Qwen3 4B.
+Use `--output-dir` with an existing directory to write GPTQ, Balanced and
+Thorough AdamW checkpoints with the same layer selection. The converter
+streams packed projections to disk by block. Allow scratch space for
+the three spools plus their published checkpoints. With `--output`, the
+report still compares all three methods and only the GPTQ file is saved.
+Z-Image's conditioning evaluation uses the penultimate decoder block.
+
+The supplied prompts have separate calibration and evaluation sets. To
+evaluate your workflow, replace these lists with distinct prompts in your
+usual languages and styles. Each list accepts 1–64 unique prompts and up
+to 256 tokens per prompt including the Z-Image template. The report compares
+each variant's conditioning with BF16 on the evaluation prompts. Lower MSE
+means closer conditioning. Image fidelity and host inference time require
+their own measurements. For an image comparison, change only the encoder
+between runs and reuse the prompt, seed, denoiser, VAE and sampling settings.
+
 ## Layer policies and precision rules
 
 ### Automatic and manual policies

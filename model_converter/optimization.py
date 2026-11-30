@@ -16,10 +16,11 @@ from .formats import (FORMATS, UNQUANTIZED_FORMATS, MICROSCALED_FORMATS, ROTATED
                       quantization_config, storage_contract, resolve_convrot_group)
 
 
-MODES = ("standard", "balanced", "thorough")
-MODE_CHOICES = [(name.title(), name) for name in MODES]
+MODES = ("standard", "balanced", "thorough", "gptq")
+MODE_CHOICES = [(name.title(), name) for name in MODES[:-1]] + [("GPTQ (calibrated)", "gptq")]
 OPTIMIZER_CHOICES = [("Prodigy + Schedule-Free", "prodigy"), ("AdamW", "adamw")]
 THOROUGH_FORMATS = FORMATS
+GPTQ_FORMATS = FORMATS
 GROUPED_INT8_FORMATS = ("asym_w4a8_int8", "w6a8_int8")
 TILE_ELEMENTS = 1024 * 1024
 SVD_RANK = 16
@@ -61,6 +62,13 @@ def settings(request, formats, probe=False):
         if mode != "standard":
             label = "Original precision" if request.format == "original" else request.format.upper()
             raise ValueError(f"{label} export requires Standard; there are no quantization parameters to optimize")
+    if mode == "gptq":
+        unsupported = ({request.format} | set(formats)) - set(GPTQ_FORMATS)
+        if unsupported:
+            raise ValueError("GPTQ has no verified rounding adapter for " + ", ".join(sorted(unsupported)))
+        if not request.calibration:
+            raise ValueError("Select a GPTQ activation file captured from the source text encoder.")
+        result["calibration"] = "captured encoder layer inputs"
     if mode == "thorough":
         unsupported = set(formats) - set(THOROUGH_FORMATS)
         if unsupported:
@@ -68,7 +76,7 @@ def settings(request, formats, probe=False):
                              + ": no verified learned-rounding adapter.")
         if probe:
             optimizer_class(result)
-    result["objective"] = "tile_svd_weighted_mse" if mode == "thorough" else "weight_mse"
+    result["objective"] = {"thorough": "tile_svd_weighted_mse", "gptq": "calibration_output_mse"}.get(mode, "weight_mse")
     result["optimizer_active"] = mode == "thorough"
     result["optimizer_name"] = dict((value, label) for label, value in OPTIMIZER_CHOICES)[result["optimizer"]]
     result["prodigy_version"] = PRODIGY_VERSION if mode == "thorough" and result["optimizer"] == "prodigy" else None
@@ -254,18 +262,25 @@ def _objective(decoded, target, vectors):
     return mse + (difference @ vectors).square().mean(), mse
 
 
-def _grouped_neighbors(target, params, bits):
-    """Bracket each weight on its group's actual INT8-decoded grid, retaining code IDs."""
+def _grouped_grid(params, bits):
+    """Return the symmetric code IDs and their actual INT8-decoded levels."""
     import torch
     if (params.codebook is not None or params.correction is not None or params.mma_packed
             or params.group_size != 16 or params.convrot_groupsize != 256):
-        raise ValueError("Grouped learned rounding requires canonical symmetric uniform storage, group 16 and rotation 256")
+        raise ValueError("Grouped rounding requires canonical symmetric uniform storage, group 16 and rotation 256")
     # Kitchen's symmetric 6-bit quantizer uses codes 1..63 (levels -31..31).
     first = 1 if bits == 6 else 0
-    codes = torch.arange(first, 1 << bits, device=target.device, dtype=torch.int32)
+    codes = torch.arange(first, 1 << bits, device=params.scale.device, dtype=torch.int32)
     levels = ((codes.float() - (1 << (bits - 1))) * params.scale.float().reshape(-1, 1))
     levels = levels.round().clamp(-127, 127)
     levels *= params.s_channel.float()[:, None].expand_as(params.scale).reshape(-1, 1)
+    return codes, levels
+
+
+def _grouped_neighbors(target, params, bits):
+    """Bracket each weight on its group's actual INT8-decoded grid, retaining code IDs."""
+    import torch
+    codes, levels = _grouped_grid(params, bits)
     values = target.reshape(-1, params.group_size).contiguous()
     upper_index = torch.searchsorted(levels.contiguous(), values).clamp(max=len(codes) - 1)
     lower_index = (upper_index - 1).clamp_min(0)
@@ -383,7 +398,7 @@ def _learn(target, original, layout, qdata, params, format, group, options, tile
 
 def quantize_optimized(read_rows, shape, name, format, device, options, checkpoint=lambda stage: None,
                        group=256, tile_elements=TILE_ELEMENTS, progress=lambda fraction, phase: None,
-                       observe=lambda event: None, group_scale_dtype="F32"):
+                       observe=lambda event: None, group_scale_dtype="F32", *, calibration=None):
     """Read bounded rows; serialize one layer's packed CPU output, never its FP32 matrix."""
     import comfy_kitchen as ck
     import torch
@@ -397,14 +412,26 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
     resolve_convrot_group(1024, group)
     if format not in ADJUSTABLE_ROTATED_FORMATS and group != 256:
         raise ValueError(f"{format} requires fixed ConvRot group 256 in this exporter")
-    if options["mode"] not in ("balanced", "thorough"):
-        raise ValueError("Optimized exporter requires Balanced or Thorough")
+    if options["mode"] not in ("balanced", "thorough", "gptq"):
+        raise ValueError("Optimized exporter requires Balanced, Thorough or GPTQ")
     if options["mode"] == "thorough" and format not in THOROUGH_FORMATS:
         raise ValueError(f"Thorough has no verified learned-rounding adapter for {format}")
     if options["mode"] == "thorough":
         optimizer_class(options)
+    calibrated = options["mode"] == "gptq"
+    rounding = None
     started = time.monotonic()
     n, k = shape
+    if calibrated:
+        if format not in GPTQ_FORMATS or calibration is None:
+            raise ValueError("GPTQ requires a supported format and captured layer inputs")
+        if format == "nvfp4":
+            # Keep the existing NVFP4 decode precision and GPTQ tile boundaries.
+            notify = progress
+            progress = lambda fraction, phase: notify(.2 * fraction, phase)
+        else:
+            from .gptq import CalibratedRounding
+            rounding = CalibratedRounding(calibration, shape, name, format, group, device, checkpoint)
     rows = max(128, tile_elements // k // 128 * 128)
     scalar = format.startswith("float8_") or format == "int8_tensorwise"
     global_scale = None
@@ -474,9 +501,14 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
                 del actual, base, target
             balanced_decoded = layout.dequantize(codes, params).float()[:len(weight), :k]
             totals["balanced_sse"] += (balanced_decoded - weight).square().sum(dtype=torch.float64).item()
-            del balanced_decoded, base_codes, base_params
+            del base_codes, base_params
             info = {"row_start": start, "row_stop": stop, "steps": 0, "planned_steps": 0,
-                    "stop_reason": "scale_search_complete" if options["mode"] == "balanced" else "zero_source"}
+                    "stop_reason": "zero_source" if options["mode"] == "thorough" else "scale_search_complete"}
+            if rounding is not None:
+                progress(.2 + .8 * start / n, "GPTQ activation-guided rounding")
+                codes, decoded, retained = rounding.refine(weight, layout, codes, params, balanced_decoded)
+                totals["gptq_retained"] += retained
+            del balanced_decoded
             if options["mode"] == "thorough" and weight.abs().amax() > 0:
                 target = _rotate(weight, format, group)
                 padded = layout.dequantize(codes, params).shape
@@ -498,7 +530,8 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
                     fallbacks[learned["fallback"]] += 1
                 del target
             totals["steps"] += info["steps"]
-            decoded = layout.dequantize(codes, params).float()[:len(weight), :k]
+            if rounding is None:
+                decoded = layout.dequantize(codes, params).float()[:len(weight), :k]
             if not torch.isfinite(decoded).all():
                 raise ValueError(f"Non-finite optimized reconstruction: {name}")
             totals["final_sse"] += (decoded - weight).square().sum(dtype=torch.float64).item()
@@ -538,6 +571,25 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
               "weight_mse_growth_limit": 1.05 if options["mode"] == "thorough" else 1.}
     if options["mode"] == "balanced":
         report["balanced_objective"] = report["final_objective"] = report["final_weight_mse"]
+    if calibrated:
+        if rounding is None:
+            from .gptq_nvfp4 import quantize_gptq_rows
+            output, metrics = quantize_gptq_rows(read_rows, shape, output, name, calibration, device,
+                                                checkpoint=checkpoint,
+                                                progress=lambda fraction, phase: notify(.2 + .8 * fraction, phase))
+        else:
+            metrics = {"calibration_output_mse": {key: value / (len(calibration) * n) for key, value in rounding.sse.items()},
+                       "held_out_output_mse": None,
+                       "decoded_weight_mse": {"balanced": totals["balanced_sse"] / count,
+                                              "gptq": totals["final_sse"] / count},
+                       "tiles_retained_from_balanced": totals["gptq_retained"], "tiles": len(tile_reports)}
+        objective = metrics["calibration_output_mse"]
+        report.update(gptq=metrics, calibration_rows=len(calibration),
+                      final_weight_mse=metrics["decoded_weight_mse"]["gptq"],
+                      balanced_objective=objective["balanced"], final_objective=objective["gptq"],
+                      elapsed_seconds=time.monotonic() - started, weight_mse_growth_limit=None)
+        if metrics["tiles_retained_from_balanced"]:
+            report["fallbacks"]["GPTQ tile retained Balanced after calibration audit"] = metrics["tiles_retained_from_balanced"]
     if not all(math.isfinite(report[key]) for key in ("baseline_weight_mse", "balanced_weight_mse", "final_weight_mse",
                                                       "balanced_objective", "final_objective")):
         raise FloatingPointError(f"Non-finite final optimization metrics: {name}")

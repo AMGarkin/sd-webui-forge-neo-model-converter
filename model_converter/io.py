@@ -10,6 +10,7 @@ import tempfile
 
 SIZES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4,
          "I16": 2, "I8": 1, "U8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1}
+GPTQ_ACTIVATIONS_KEY = "model_converter_gptq_activations"
 
 
 def unique_object(pairs):
@@ -85,6 +86,8 @@ def inspect(source, with_metadata=False):
     tensors = {}
     combined_metadata = {}
     for path, (header, metadata) in files.items():
+        if GPTQ_ACTIVATIONS_KEY in metadata:
+            raise ValueError("This file contains GPTQ activations. Select the original encoder as the source.")
         if any("quant" in key.lower() for key in metadata):
             raise ValueError("Already quantized metadata is not accepted")
         for key, value in metadata.items():

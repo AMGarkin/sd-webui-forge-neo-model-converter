@@ -208,9 +208,11 @@ class Jobs:
                                 learned = (f"{optimization['actual_steps']}/{optimization.get('planned_steps', 0)} learned steps; "
                                            f"{optimization.get('early_stopped_tiles', 0)} tiles stopped early; "
                                            if optimization["mode"] == "thorough" else "0 learned steps; ")
-                                objective = (f"SVD objective improved vs Balanced in {optimization['improved_objective_layers']}/{optimization['optimized_layers']} layers; "
-                                             if optimization["mode"] == "thorough" else "")
-                                log_console("Optimization", f"{optimization['mode'].title()}; {objective}weight MSE improved vs Standard in {optimization['improved_weight_mse_layers']}/{optimization['optimized_layers']} layers; "
+                                label = {"thorough": "SVD objective", "gptq": "Calibration output MSE"}.get(optimization["mode"])
+                                objective = (f"{label} improved vs Balanced in {optimization['improved_objective_layers']}/{optimization['optimized_layers']} layers; "
+                                             if label else "")
+                                mode = "GPTQ" if optimization["mode"] == "gptq" else optimization["mode"].title()
+                                log_console("Optimization", f"{mode}; {objective}weight MSE improved vs Standard in {optimization['improved_weight_mse_layers']}/{optimization['optimized_layers']} layers; "
                                             f"{learned}{optimization['fallbacks']} reported candidate retentions/fallbacks")
                         else:
                             action = "cast" if request.format in PRECISION_DTYPES else "preserve" if request.format == "original" else "quantize"

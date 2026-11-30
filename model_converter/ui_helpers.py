@@ -254,8 +254,9 @@ def summary(snapshot):
         message += "\n" + optimization
     optimized = report.get("optimization", {})
     if optimized.get("optimized_layers"):
+        objective = {"thorough": "SVD objective", "gptq": "Calibration output MSE"}.get(optimized["mode"])
         message += (f"\nWeight MSE improved vs Standard in {optimized['improved_weight_mse_layers']}/{optimized['optimized_layers']} layers. "
-                    + (f"SVD objective improved vs Balanced in {optimized['improved_objective_layers']}/{optimized['optimized_layers']} layers. " if optimized["mode"] == "thorough" else "")
+                    + (f"{objective} improved vs Balanced in {optimized['improved_objective_layers']}/{optimized['optimized_layers']} layers. " if objective else "")
                     + "These metrics do not establish image quality.")
         if optimized["mode"] == "thorough":
             message += (f"\nLearned steps: {optimized['actual_steps']}/{optimized.get('planned_steps', 0)}. "

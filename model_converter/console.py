@@ -47,6 +47,8 @@ def optimization_summary(selection):
     if not selection or not selection.get("applied", True):
         return ""
     mode = selection.get("mode", "standard")
+    if mode == "gptq":
+        return "Optimization: GPTQ with captured encoder inputs and Balanced scales"
     if mode == "thorough":
         optimizer = ("Prodigy + Schedule-Free (Schedule-Free off)" if selection['optimizer'] == 'prodigy' else "AdamW")
         if selection.get('use_speed') and selection['optimizer'] == 'prodigy':

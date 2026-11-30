@@ -64,10 +64,14 @@ class Request:
     optimization_early_stop: bool = True
     optimization_patience: int = 100
     optimization_min_delta: float = .001
+    calibration: str = ""
 
     def __post_init__(self):
         self.source = clean_path(self.source)
         self.output = clean_path(self.output)
+        self.calibration = clean_path(self.calibration)
+        if self.calibration:
+            self.calibration = str(Path(self.calibration).resolve())
         self.device = normalize_device(self.device)
         resolve_convrot_group(1024, self.convrot_group_size, self.dynamic_convrot)
         if self.optimization_steps is None and self.optimization_optimizer in ("prodigy", "adamw"):
@@ -157,6 +161,12 @@ def _plan_local(request, probe=True):
                       for fmt in format_counts if fmt in ROTATED_FORMATS}
     group_scale_dtypes = {e["format"]: e["group_scale_dtype"] for e in entries if e.get("group_scale_dtype")}
     optimization = optimization_settings(request, format_counts, probe)
+    if request.optimization_mode == "gptq":
+        from .calibration import inspect_activations
+        _, digest = inspect_activations(request.calibration, entries)
+        widths = [e["shape"][1] for e in entries if e["action"] == "quantize"]
+        optimization["source_sha256"] = digest
+        optimization["largest_covariance_bytes"] = 4 * max(widths) ** 2
     availability = capabilities(request.device, formats=tuple(format_counts), convrot_groups=convrot_groups,
                                 group_scale_dtypes=group_scale_dtypes) if probe and format_counts else {}
     for format, capability in availability.items():
@@ -169,9 +179,11 @@ def _plan_local(request, probe=True):
                 width = max(256, group)
                 sample = torch.linspace(-1, 1, 8 * width).reshape(8, width)
                 try:
-                    quantize_optimized(lambda start, stop: sample[start:stop], sample.shape, "probe.weight", fmt,
-                                       request.device, {**optimization, "steps": 1, "early_stop": False}, group=group,
-                                       group_scale_dtype=group_scale_dtypes.get(fmt, "F32"))
+                    read_rows = lambda start, stop: sample[start:stop]
+                    options = {**optimization, "steps": 1, "early_stop": False}
+                    quantize_optimized(read_rows, sample.shape, "probe.weight", fmt, request.device, options,
+                                       group=group, group_scale_dtype=group_scale_dtypes.get(fmt, "F32"),
+                                       calibration=sample if request.optimization_mode == "gptq" else None)
                 except Exception as error:
                     raise ValueError(f"{request.optimization_mode.title()} {fmt} API probe failed: {error}") from error
             availability[fmt]["optimization_probe"] = {"mode": request.optimization_mode, "available": True,
@@ -215,6 +227,10 @@ def _plan_local(request, probe=True):
     loader_notes.extend(source_layout.get("warnings", []))
     if source_layout["adapter"] in ("universal-identity", "transformers-identity"):
         loader_notes.append(source_layout["status"])
+    if request.optimization_mode == "gptq" and any(
+            name.endswith("text_model.embeddings.token_embedding.weight") for name in tensors):
+        loader_notes.append("Check quantization support in the target CLIP loader. Tested default Forge Neo and ComfyUI "
+                            "CLIP-L loaders reject packed NVFP4 weights.")
     if not unquantized and "encoder.feature_extractor.mel_mean" in tensors and "decoder.layernorm_embedding.weight" in tensors:
         loader_notes.append("SheetSage2: the inspected ComfyUI audio-encoder loader uses ordinary manual_cast operations and does not consume comfy_quant. This export needs a quantization-aware loader; audio inference is not validated.")
     identity = qwen3vl_identity(tensors)
@@ -463,6 +479,21 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
               "validation": {"structural": False, "model_loader": False, "generation": False}}
     source_stats = {f: (Path(f).stat().st_size, Path(f).stat().st_mtime_ns)
                     for e in conversion_plan["layers"] for f in input_files(e)}
+    if request.optimization_mode == "gptq":
+        from .calibration import inspect_activations, source_digest
+        emit({"event": "progress", "phase": "Verify GPTQ calibration and source weights", "fraction": 0})
+        calibration_path = Path(request.calibration)
+        calibration_stat = calibration_path.stat()
+        calibration_identity = calibration_stat.st_size, calibration_stat.st_mtime_ns
+        activation_specs, expected_digest = inspect_activations(calibration_path, conversion_plan["layers"])
+        if expected_digest != source_digest(conversion_plan["layers"], cancelled):
+            raise ValueError("GPTQ activations were captured for different source weights.")
+
+        def check_calibration():
+            stat = calibration_path.stat()
+            if (stat.st_size, stat.st_mtime_ns) != calibration_identity:
+                raise ValueError("GPTQ activation file changed during conversion.")
+
     writer = StreamWriter(request.output, work_dir=work_dir, metadata=conversion_plan["source_metadata"])
     total_bytes = sum(e["data_offsets"][1] - e["data_offsets"][0] for e in conversion_plan["layers"])
     completed_bytes = 0
@@ -475,7 +506,7 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
             def checkpoint(operation):
                 nonlocal last_step_event
                 cancelled()
-                if operation.startswith("Thorough learned rounding"):
+                if operation.startswith(("Thorough learned rounding", "GPTQ column compensation")):
                     now = time.monotonic()
                     if now - last_step_event < .25:
                         return
@@ -497,13 +528,21 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                 optimization_report = None
                 if entry["action"] == "quantize" and request.optimization_mode != "standard":
                     stage = "quantize"
+                    read_rows = lambda start, stop: reader.get_tensor(entry["name"], start, stop)
+                    samples = None
+                    if request.optimization_mode == "gptq":
+                        check_calibration()
+                        checkpoint("Read captured GPTQ activations")
+                        with TensorReader(calibration_path, activation_specs) as activation_reader:
+                            samples = activation_reader.get_tensor(entry["name"])
                     result, mse, optimization_report = quantize_optimized(
-                        lambda start, stop: reader.get_tensor(entry["name"], start, stop),
-                        entry["shape"], entry["name"], layer_format, request.device,
+                        read_rows, entry["shape"], entry["name"], layer_format, request.device,
                         conversion_plan["optimization_selection"], checkpoint,
                         group=entry.get("convrot_group_size") or 256, progress=optimization_progress,
                         group_scale_dtype=entry.get("group_scale_dtype") or "F32",
+                        calibration=samples,
                         observe=lambda event: emit({**event, "event": "optimization"}))
+                    del samples
                     for reason, count in optimization_report["fallbacks"].items():
                         report["fallbacks"].append({"name": entry["name"], "reason": reason, "occurrences": count})
                 elif entry["action"] == "quantize" and layer_format == "nvfp4":
@@ -553,6 +592,8 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
             stat = Path(source).stat()
             if (stat.st_size, stat.st_mtime_ns) != expected:
                 raise ValueError("Source changed during conversion")
+        if request.optimization_mode == "gptq":
+            check_calibration()
         stage = "validate_and_publish"
         writer.finish(lambda path: validate_output(path, conversion_plan, cancelled=cancelled, emit=emit), cancelled, emit)
     except Exception as error:

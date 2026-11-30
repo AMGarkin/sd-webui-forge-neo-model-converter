@@ -3,6 +3,7 @@
 import json
 from copy import copy
 from pathlib import Path
+from uuid import uuid4
 
 import gradio as gr
 from gradio.processing_utils import save_bytes_to_cache
@@ -11,8 +12,9 @@ from modules.paths_internal import models_path, script_path
 from modules.ui_components import ToolButton
 
 from model_converter.core import Request
+from model_converter.calibration_prompts import DEFAULT_DATASET, EXAMPLE_SOURCES, calibration_examples
 from model_converter.formats import UNQUANTIZED_FORMATS
-from model_converter.optimization import MODE_CHOICES, OPTIMIZER_CHOICES, THOROUGH_FORMATS
+from model_converter.optimization import GPTQ_FORMATS, MODE_CHOICES, OPTIMIZER_CHOICES, THOROUGH_FORMATS
 from model_converter.console import log_console
 from model_converter.diagnostics import exception_message
 from model_converter.jobs import Jobs
@@ -102,7 +104,8 @@ def build_tab():
                         refresh = ToolButton(value="\U0001f504", elem_id="model_converter_refresh",
                                              tooltip="Refresh model folders and files")
                     source = gr.Dropdown(choices=files_in_folder(inventory, initial_folder), allow_custom_value=True,
-                                         label="Model file, or paste a full path", value=None)
+                                         label="Source model file", value=None,
+                                         info="Select the original weights to convert or paste their full path.")
                 with gr.Group(visible=False) as hf_inputs:
                     hf_repo = gr.Textbox(label="Hugging Face repository", placeholder="OpenMOSS-Team/MOSS-Image-SFT")
                     hf_revision = gr.Textbox(label="Revision (optional)", placeholder="main, tag or immutable commit")
@@ -116,7 +119,7 @@ def build_tab():
                 format = gr.Dropdown(choices=[label for label, _ in FORMAT_CHOICES], value="FP8 e4m3fn", label="Output format",
                     info="BF16/FP16 cast all floating tensors, including norms and biases, on CPU. Non-floating buffers stay unchanged. These exports use Standard without quantization or layer protections. FP16 overflow fails explicitly.")
                 optimization_mode = gr.Dropdown(choices=[label for label, _ in MODE_CHOICES], value="Standard", label="Optimization",
-                    info="Standard: direct conversion. Balanced: scale search. Thorough: scale search and learned rounding; takes longer. Reconstruction metrics do not guarantee image quality.")
+                    info="Standard: direct conversion. Balanced: scale search. Thorough: learned rounding. GPTQ: activation-calibrated rounding for text encoders.")
                 gr.Markdown("Local outputs are saved beside the source. HF outputs use the host's diffusion/text-encoder model folder. "
                             "Sources and existing outputs are never overwritten.")
             with gr.Column(scale=1, min_width=320, elem_id="model_converter_run"):
@@ -127,6 +130,24 @@ def build_tab():
                 status = gr.Textbox(label="Status", value="Ready", lines=1, max_lines=2, interactive=False)
                 result = gr.Textbox(label="Result", lines=2, interactive=False)
         state = gr.State("")
+        with gr.Group(visible=False) as calibration_options:
+            gr.Markdown("In txt2img, select the original under **VAE / Text Encoder**. "
+                        "Use that same file as the **Source model file** here. "
+                        "Capture will load the selected workflow if needed.")
+            with gr.Row():
+                use_forge_encoder = gr.Button("Use Forge encoder as source", size="sm")
+                example_source = gr.Dropdown(choices=[label for label, _ in EXAMPLE_SOURCES], value=EXAMPLE_SOURCES[0][0],
+                                            label="Calibration examples")
+            calibration_dataset = gr.Textbox(label="Public Hugging Face dataset", value=DEFAULT_DATASET, visible=False,
+                info="Uses up to 32 text excerpts from Data Studio. Accepts a dataset page, viewer URL, or dataset ID.")
+            calibration_prompts = gr.Textbox(label="Calibration prompts", lines=3, visible=False,
+                info="One representative prompt per line.")
+            with gr.Row():
+                capture = gr.Button("Capture activations", size="sm")
+                capture_status = gr.Textbox(label="Calibration status", interactive=False)
+            with gr.Accordion("Reuse a captured activation file", open=False):
+                calibration = gr.Textbox(label="GPTQ activation file", placeholder="Path to a captured .safetensors file",
+                    info="A new capture fills this path automatically.")
         with gr.Accordion("Advanced options", open=False):
             output = gr.Textbox(label="Output path (optional)", placeholder="Folder or filename.safetensors; empty = automatic",
                 info="A .safetensors filename selects a file; an existing folder, a path ending in / or \\, or a name without an extension selects a folder (created if needed). Relative folders use the Forge root; bare filenames are saved beside the source. Folder outputs get an automatic model/format filename.")
@@ -228,7 +249,8 @@ def build_tab():
                             profile_formats, pruned_protection, first_blocks, last_blocks, preserve_patterns,
                             layer_rules, save_report]
         for component in (folder, source, hf_repo, hf_revision, hf_component, hf_set, profile,
-                          status, result, diagnostics, defaults_status):
+                          status, result, diagnostics, defaults_status, calibration, calibration_prompts, capture_status,
+                          example_source, calibration_dataset):
             component.do_not_save_to_config = True
 
         def save_converter_defaults(*values):
@@ -254,7 +276,7 @@ def build_tab():
                    general=True, model=True, formats=False, kind="local", repo="", revision="", component=None,
                    weight_set=None, keep=True, catalog=None, protections=True, rotation_group=256, dynamic_rotation=False,
                    optimization="standard", optimizer="prodigy", speed=False, steps=None, seed=0,
-                   early_stop=True, patience=100, min_gain=.1, command="convert"):
+                   early_stop=True, patience=100, min_gain=.1, activation_file="", command="convert"):
             if previous:
                 try:
                     active = jobs.snapshot(previous)
@@ -312,6 +334,8 @@ def build_tab():
                                             optimization_use_speed=speed, optimization_steps=None if steps in (None, 0) else int(steps), optimization_seed=int(seed),
                                             optimization_early_stop=early_stop, optimization_patience=int(patience),
                                             optimization_min_delta=float(min_gain) / 100,
+                                            calibration=(str((Path(script_path) / clean_path(activation_file)).resolve())
+                                                         if optimization == "gptq" and clean_path(activation_file) else ""),
                                             source_provenance=origin, **hf_fields), command, temp_dir=host_temp_dir())
             except Exception as error:
                 message = exception_message(error)
@@ -369,7 +393,7 @@ def build_tab():
                   protect_general, protect_model, profile_formats, source_kind, hf_repo, hf_revision,
                   hf_component, hf_set, hf_keep, hf_catalog, protect_layers, convrot_group_size, dynamic_convrot,
                   optimization_mode, optimization_optimizer, optimization_speed, optimization_steps, optimization_seed,
-                  optimization_early_stop, optimization_patience, optimization_min_gain]
+                  optimization_early_stop, optimization_patience, optimization_min_gain, calibration]
         monitor_outputs = [progress, result, diagnostics, report, start, preview, status, poll, prepare_report, report_file]
         for button, command in ((preview, "plan"), (start, "convert")):
             button.click(lambda *args, cmd=command: launch(*args, command=cmd), inputs, [state, *monitor_outputs],
@@ -411,13 +435,91 @@ def build_tab():
         def update_optimization(fmt, mode):
             fmt = choice_value(FORMAT_CHOICES, fmt)
             mode = choice_value(MODE_CHOICES, mode)
-            choices = MODE_CHOICES if fmt in THOROUGH_FORMATS else MODE_CHOICES[:2] if fmt not in UNQUANTIZED_FORMATS else MODE_CHOICES[:1]
+            supported = {"standard"}
+            if fmt not in UNQUANTIZED_FORMATS:
+                supported.add("balanced")
+            if fmt in THOROUGH_FORMATS:
+                supported.add("thorough")
+            if fmt in GPTQ_FORMATS:
+                supported.add("gptq")
+            choices = [choice for choice in MODE_CHOICES if choice[1] in supported]
             # Reset an unavailable selection visibly when the output format changes.
             selected = next((label for label, value in choices if value == mode), "Standard")
             return gr.update(choices=[label for label, _ in choices], value=selected,
                              interactive=fmt not in UNQUANTIZED_FORMATS)
         format.change(update_optimization, [format, optimization_mode], optimization_mode, queue=False)
         panel.load(update_optimization, [format, optimization_mode], optimization_mode, queue=False)
+
+        def show_calibration(fmt, mode):
+            return gr.update(visible=choice_value(FORMAT_CHOICES, fmt) in GPTQ_FORMATS and choice_value(MODE_CHOICES, mode) == "gptq")
+
+        optimization_mode.change(show_calibration, [format, optimization_mode], calibration_options, queue=False)
+        format.change(show_calibration, [format, optimization_mode], calibration_options, queue=False)
+        panel.load(show_calibration, [format, optimization_mode], calibration_options, queue=False)
+
+        def show_example_source(choice):
+            mode = choice_value(EXAMPLE_SOURCES, choice)
+            return gr.update(visible=mode == "hf"), gr.update(visible=mode == "custom")
+
+        example_source.change(show_example_source, example_source, [calibration_dataset, calibration_prompts], queue=False)
+
+        def select_forge_encoder(kind, selected_folder, selected_source):
+            try:
+                from model_converter.forge_calibration import selected_encoder_files
+                paths = selected_encoder_files()
+                if not paths:
+                    raise ValueError("Select an original standalone text encoder in Forge's VAE / Text Encoder dropdown first.")
+                models = model_choices()
+                current = None
+                if choice_value(SOURCE_CHOICES, kind) == "local" and clean_path(selected_source):
+                    try:
+                        current = Path(selected_model_source(selected_source, selected_folder, models, script_path))
+                    except (OSError, ValueError):
+                        pass
+                src = paths[0] if len(paths) == 1 else next((path for path in paths if path == current), None)
+                if src is None:
+                    raise ValueError("Forge has several original encoders selected. Pick the one to convert under Source model file. "
+                                     f"Choices are {', '.join(path.name for path in paths)}.")
+                directory = str(src.parent)
+                if str(src) not in {path for _, path in models}:
+                    models.append((f"Forge/{src.parent.name}/{src.name}", str(src)))
+                return ("Local disk", gr.update(choices=model_folders(models), value=directory),
+                        gr.update(choices=files_in_folder(models, directory), value=str(src)),
+                        gr.skip() if src == current else "", f"Source selected from Forge. {src.name}")
+            except Exception as error:
+                return gr.skip(), gr.skip(), gr.skip(), gr.skip(), exception_message(error)
+
+        use_forge_encoder.click(select_forge_encoder, [source_kind, folder, source],
+                                [source_kind, folder, source, calibration, capture_status], queue=False)
+
+        def record_calibration(kind, selected_folder, selected_source, example_choice, dataset, prompts, job_id):
+            try:
+                if choice_value(SOURCE_CHOICES, kind) != "local":
+                    raise ValueError("Choose the original standalone encoder on Local disk to capture from Forge.")
+                try:
+                    active = jobs.snapshot(job_id) if job_id else None
+                except KeyError:
+                    active = None
+                if active and not active["done"]:
+                    raise ValueError("Wait for the current conversion to finish before capturing activations.")
+                src = Path(selected_model_source(selected_source, selected_folder, model_choices(), script_path))
+                examples, provenance = calibration_examples(choice_value(EXAMPLE_SOURCES, example_choice), dataset, prompts)
+                from model_converter.forge_calibration import capture_loaded_encoder
+                folder_path = Path(models_path) / "ModelConverterCalibration"
+                folder_path.mkdir(parents=True, exist_ok=True)
+                output = folder_path / (src.stem + f".{uuid4().hex[:8]}.gptq-activations.safetensors")
+                result = capture_loaded_encoder(src, output, examples, provenance=provenance)
+                count = len(result["unobserved"])
+                details = (f"{count} mapped projections were not exercised. Preview to check coverage."
+                           if count else "Ready to preview or quantize.")
+                samples = result["examples"]
+                dataset_label = f" from {samples['dataset']}" if samples["kind"] == "huggingface_dataset" else ""
+                return result["path"], f"Captured {result['captured']} projections using {samples['count']} examples{dataset_label}. {details}"
+            except Exception as error:
+                return gr.skip(), exception_message(error)
+
+        capture.click(record_calibration, [source_kind, folder, source, example_source, calibration_dataset, calibration_prompts, state],
+                      [calibration, capture_status], queue=False)
         refresh.click(refresh_models, [folder, source], [folder, source], queue=False)
         def update_source_kind(kind):
             kind = choice_value(SOURCE_CHOICES, kind)
