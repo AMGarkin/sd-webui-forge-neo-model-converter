@@ -4,6 +4,7 @@ import errno
 
 
 def exception_message(error):
+    """Format an exception for the converter status display."""
     message = str(error)
     if isinstance(error, FileNotFoundError):
         return f"File or directory not found: {error.filename or message}"
@@ -19,6 +20,7 @@ def exception_message(error):
 
 
 def exit_message(code, published=False):
+    """Describe an unexpected worker exit and its last known operation."""
     unsigned = code & 0xFFFFFFFF
     if unsigned == 0xC0000005:
         message = ("The conversion process crashed in native code (Windows access violation, 0xC0000005). "

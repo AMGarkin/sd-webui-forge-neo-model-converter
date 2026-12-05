@@ -4,11 +4,13 @@ import re
 
 
 def normalize_device(value):
+    """Normalize the requested device name to the worker protocol."""
     value = str(value or "auto").strip().lower()
     return {"automatic": "auto", "gpu (cuda)": "cuda", "gpu": "cuda"}.get(value, value)
 
 
 def resolve_device(value):
+    """Resolve automatic device selection and validate explicit requests."""
     value = normalize_device(value)
     if value == "auto":
         import torch

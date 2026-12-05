@@ -33,6 +33,7 @@ STAR_LABELS = {
     "Flux 2 Tight": "FLUX.2 / Klein (W4A8/W6A8: include MLP)",
     "Qwen-Image W4A8": "Qwen-Image (W4A8/W6A8)",
     "Fibo-2.0-edit-turbo": "Fibo 2.0 (preserve Perceiver)",
+    "KandinskyImageSR": "Kandinsky ImageSR 2.0",
     "Text-Encoder": "Text encoder", "Text-Encoder HQ": "Text encoder HQ",
     "Text-Encoder MaxQ": "Text encoder MaxQ", "SDXL (Not NVFP4)": "SDXL",
     "minimax_h3": "MiniMax H3", "minimax_h3_image": "MiniMax H3 Image",
@@ -46,6 +47,7 @@ STAR_LABELS = {
 
 
 def canonical_ui_profile(profile):
+    """Resolve a legacy profile identifier to its visible recipe."""
     while profile in ALIASES:
         profile = ALIASES[profile]
     return profile
@@ -53,6 +55,7 @@ def canonical_ui_profile(profile):
 
 @lru_cache(maxsize=1)
 def model_profile_choices():
+    """Build the sorted list of visible conversion policies."""
     choices = {key: info[0] for key, info in PROFILE_INFO.items()}
     for name in catalog_data()[0]["models"]:
         key = "star:" + name
@@ -67,4 +70,5 @@ def model_profile_choices():
 
 
 def profile_label(profile):
+    """Return the display label for the resolved policy."""
     return dict((key, label) for label, key in model_profile_choices()).get(canonical_ui_profile(profile), profile)

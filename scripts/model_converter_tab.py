@@ -38,6 +38,7 @@ SOURCE_CHOICES = [("Local disk", "local"), ("Hugging Face", "huggingface")]
 
 
 def host_directories():
+    """Collect host model directories for each accepted source category."""
     roots = {}
     try:
         from modules import shared
@@ -56,10 +57,12 @@ def host_directories():
 def host_roots():
     # Forge supports multiple search roots. Use the first explicitly configured
     # directory as an automatic destination, and inventory every configured root.
+    """Return the default host directory for each model category."""
     return {category: paths[0] for category, paths in host_directories().items()}
 
 
 def model_choices():
+    """Discover the local models available in the Forge tab."""
     roots = [Path(base) / category for base in (models_path, Path(script_path) / "models")
              for category in ("Stable-diffusion", "text_encoder")]
     return discover_models([*roots, HF_CACHE,
@@ -67,6 +70,7 @@ def model_choices():
 
 
 def host_temp_dir():
+    """Return the host-owned parent for temporary conversion jobs."""
     try:
         from modules import shared
         value = clean_path(shared.opts.temp_dir)
@@ -76,6 +80,7 @@ def host_temp_dir():
 
 
 def cleanup_host_jobs():
+    """Remove abandoned temporary job data from previous sessions."""
     try:
         from modules import shared
         enabled = shared.opts.clean_temp_dir_at_start
@@ -88,6 +93,7 @@ def cleanup_host_jobs():
 
 
 def build_tab():
+    """Build the Forge tab and register its UI callbacks."""
     cleanup_host_jobs()
     inventory = model_choices()
     folders = model_folders(inventory)
@@ -157,7 +163,7 @@ def build_tab():
                 convrot_group_size = gr.Dropdown(choices=["4", "16", "64", "256", "1024"], value="256",
                     label="ConvRot group size", info="INT8 ConvRot and INT4 ConvRot only. With Dynamic on, this is the minimum group size.")
                 dynamic_convrot = gr.Checkbox(value=False, label="Dynamic ConvRot groups",
-                    info="Choose the largest compatible group per layer, from the selected minimum up to 1024. Use minimum 64 or 16 to include narrower widths. W4A8/W6A8 require 256 in the target CUDA loader.")
+                    info="Choose the largest compatible group per layer, from the selected minimum up to 1024. Use minimum 64 or 16 to include narrower widths. Grouped W3A8/W4A8/W5A8/W6A8 use 256.")
             with gr.Accordion("Thorough optimization settings", open=False):
                 optimization_optimizer = gr.Dropdown(choices=[label for label, _ in OPTIMIZER_CHOICES],
                     value="Prodigy + Schedule-Free", label="Learned-rounding optimizer",
@@ -180,7 +186,7 @@ def build_tab():
                             "These settings apply to rounding logits, not model training.")
                 gr.Markdown("Thorough uses a bounded SVD objective derived from source weights, without prompt/image calibration. "
                             "It retains the best accepted discrete candidate and permits at most 5% higher weight MSE than Balanced. "
-                            "Thorough is available for all nine quantized formats, including W4A8/W6A8.")
+                            "Thorough is available for all quantized formats.")
             with gr.Row():
                 with gr.Column(min_width=320):
                     profile = gr.Dropdown(choices=model_profile_choices(),
@@ -204,7 +210,7 @@ def build_tab():
                     info="Available only when this profile defines extra rules and model-specific protection is enabled. This does not prune weights.")
                 gr.Markdown("The master switch overrides all layer preservation rules below. "
                             "Only supported floating-point 2-D weights with valid format dimensions can be quantized. "
-                            "Input widths must fit the selected ConvRot group. INT4 also requires a multiple of 64; W4A8/W6A8 retain rotation group 256. "
+                            "Input widths must fit the selected ConvRot group. INT4 also requires a multiple of 64. Grouped W3A8/W4A8/W5A8/W6A8 use rotation group 256. "
                             "Biases, norms and convolutions keep their source dtypes; quantization scales can be FP32.")
             with gr.Row():
                 first_blocks = gr.Number(value=0, minimum=0, maximum=10000, precision=0,
@@ -254,6 +260,7 @@ def build_tab():
             component.do_not_save_to_config = True
 
         def save_converter_defaults(*values):
+            """Persist converter preferences to the host UI configuration."""
             try:
                 from modules import shared
                 defaults = copy(shared.demo.ui_loadsave)
@@ -277,6 +284,7 @@ def build_tab():
                    weight_set=None, keep=True, catalog=None, protections=True, rotation_group=256, dynamic_rotation=False,
                    optimization="standard", optimizer="prodigy", speed=False, steps=None, seed=0,
                    early_stop=True, patience=100, min_gain=.1, activation_file="", command="convert"):
+            """Validate a UI request and start its conversion or preview worker."""
             if previous:
                 try:
                     active = jobs.snapshot(previous)
@@ -351,6 +359,7 @@ def build_tab():
                     gr.update(active=True), gr.update(interactive=False), gr.update(value=None, visible=False))
 
         def monitor(job_id):
+            """Poll the worker and update the status and result controls."""
             try:
                 snapshot = jobs.snapshot(job_id)
             except KeyError:
@@ -367,6 +376,7 @@ def build_tab():
                     prepare_report: gr.update(interactive=bool(snapshot["report"]))}
 
         def download_report(job_id):
+            """Expose the completed report for download."""
             try:
                 snapshot = jobs.snapshot(job_id)
             except KeyError:
@@ -402,12 +412,14 @@ def build_tab():
         prepare_report.click(download_report, state, report_file, queue=False, show_progress="hidden")
 
         def stop(job_id):
+            """Request cancellation of the current worker."""
             if job_id:
                 jobs.cancel(job_id)
 
         cancel.click(stop, state, [], queue=False)
 
         def select_folder(selected_folder):
+            """Update the available source files for the selected folder."""
             choices = model_choices()
             if selected_folder:
                 selected_folder = resolve_source(selected_folder, script_path, model_folders(choices))
@@ -416,6 +428,7 @@ def build_tab():
             return gr.update(choices=files_in_folder(choices, clean_path(selected_folder)), value=None)
 
         def refresh_models(selected_folder, selected_file):
+            """Refresh local source choices from the host model directories."""
             models = model_choices()
             choices = model_folders(models)
             if selected_folder:
@@ -429,10 +442,12 @@ def build_tab():
 
         folder.input(select_folder, folder, source, queue=False)
         def update_start(fmt):
+            """Update the job controls after a start attempt."""
             return gr.update(value="Save model" if choice_value(FORMAT_CHOICES, fmt) in UNQUANTIZED_FORMATS else "Quantize model")
         format.change(update_start, format, start, queue=False)
         panel.load(update_start, format, start, queue=False)
         def update_optimization(fmt, mode):
+            """Adjust optimization controls for the selected mode and format."""
             fmt = choice_value(FORMAT_CHOICES, fmt)
             mode = choice_value(MODE_CHOICES, mode)
             supported = {"standard"}
@@ -451,6 +466,7 @@ def build_tab():
         panel.load(update_optimization, [format, optimization_mode], optimization_mode, queue=False)
 
         def show_calibration(fmt, mode):
+            """Show the calibration inputs required by the selected mode."""
             return gr.update(visible=choice_value(FORMAT_CHOICES, fmt) in GPTQ_FORMATS and choice_value(MODE_CHOICES, mode) == "gptq")
 
         optimization_mode.change(show_calibration, [format, optimization_mode], calibration_options, queue=False)
@@ -458,12 +474,14 @@ def build_tab():
         panel.load(show_calibration, [format, optimization_mode], calibration_options, queue=False)
 
         def show_example_source(choice):
+            """Show controls for the chosen calibration prompt source."""
             mode = choice_value(EXAMPLE_SOURCES, choice)
             return gr.update(visible=mode == "hf"), gr.update(visible=mode == "custom")
 
         example_source.change(show_example_source, example_source, [calibration_dataset, calibration_prompts], queue=False)
 
         def select_forge_encoder(kind, selected_folder, selected_source):
+            """Copy the selected Forge encoder into the source picker."""
             try:
                 from model_converter.forge_calibration import selected_encoder_files
                 paths = selected_encoder_files()
@@ -493,6 +511,7 @@ def build_tab():
                                 [source_kind, folder, source, calibration, capture_status], queue=False)
 
         def record_calibration(kind, selected_folder, selected_source, example_choice, dataset, prompts, job_id):
+            """Capture conditioning inputs and return the activation artifact path."""
             try:
                 if choice_value(SOURCE_CHOICES, kind) != "local":
                     raise ValueError("Choose the original standalone encoder on Local disk to capture from Forge.")
@@ -522,12 +541,14 @@ def build_tab():
                       [calibration, capture_status], queue=False)
         refresh.click(refresh_models, [folder, source], [folder, source], queue=False)
         def update_source_kind(kind):
+            """Switch source controls between local and Hugging Face inputs."""
             kind = choice_value(SOURCE_CHOICES, kind)
             return gr.update(visible=kind == "local"), gr.update(visible=kind == "huggingface")
         source_kind.change(update_source_kind, source_kind, [local_inputs, hf_inputs], queue=False)
         panel.load(update_source_kind, source_kind, [local_inputs, hf_inputs], queue=False)
 
         def list_hf_components(repo, revision):
+            """Discover selectable components in the supplied Hugging Face source."""
             try:
                 catalog = hf_inventory(repo.strip(), revision.strip(), HF_CACHE)
                 folders = sorted({g["folder"] for g in catalog["sets"]})
@@ -544,6 +565,7 @@ def build_tab():
                 return {}, gr.update(choices=[], value=None), gr.update(choices=[], value=None), message
 
         def select_hf_component(component, catalog):
+            """Apply the selected Hugging Face component to the conversion inputs."""
             folder = "" if component == "." else component
             sets = [(g["stem"], g["stem"]) for g in catalog.get("sets", []) if g["folder"] == folder]
             return gr.update(choices=sets, value=sets[0][1] if len(sets) == 1 else None)
@@ -551,6 +573,7 @@ def build_tab():
         hf_list.click(list_hf_components, [hf_repo, hf_revision], [hf_catalog, hf_component, hf_set, hf_status])
         hf_component.input(select_hf_component, [hf_component, hf_catalog], hf_set, queue=False)
         def update_profile_options(selected_profile, selected_folder, src, general, model, formats, extra, kind="local", protections=True, fmt="float8_e4m3fn"):
+            """Refresh the profile details for the selected input and output format."""
             selected_profile = canonical_ui_profile(selected_profile)
             kind = choice_value(SOURCE_CHOICES, kind)
             fmt = choice_value(FORMAT_CHOICES, fmt)
@@ -605,6 +628,7 @@ def build_tab():
         protect_general.input(update_profile_options, control_inputs, control_outputs, queue=False)
         protect_layers.change(update_profile_options, control_inputs, control_outputs, queue=False)
         def update_protection_controls(enabled):
+            """Update available profile protection and override controls."""
             return gr.update(interactive=enabled), gr.update(interactive=enabled)
         protect_layers.change(update_protection_controls, protect_layers, [protect_general, protect_model], queue=False)
         panel.load(update_protection_controls, protect_layers, [protect_general, protect_model], queue=False)

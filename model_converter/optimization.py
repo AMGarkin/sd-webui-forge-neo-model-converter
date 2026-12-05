@@ -13,7 +13,7 @@ import math
 import time
 
 from .formats import (FORMATS, UNQUANTIZED_FORMATS, MICROSCALED_FORMATS, ROTATED_FORMATS, ADJUSTABLE_ROTATED_FORMATS,
-                      quantization_config, storage_contract, resolve_convrot_group)
+                      GROUPED_INT8_BITS, quantization_config, storage_contract, resolve_convrot_group)
 
 
 MODES = ("standard", "balanced", "thorough", "gptq")
@@ -21,7 +21,6 @@ MODE_CHOICES = [(name.title(), name) for name in MODES[:-1]] + [("GPTQ (calibrat
 OPTIMIZER_CHOICES = [("Prodigy + Schedule-Free", "prodigy"), ("AdamW", "adamw")]
 THOROUGH_FORMATS = FORMATS
 GPTQ_FORMATS = FORMATS
-GROUPED_INT8_FORMATS = ("asym_w4a8_int8", "w6a8_int8")
 TILE_ELEMENTS = 1024 * 1024
 SVD_RANK = 16
 SCALE_RATIOS = (1., .975, .95, .9, .85, .8, .75, .7)
@@ -31,6 +30,7 @@ REGULARIZER_RAMP_STEPS = 400
 
 
 def validate_settings(mode, optimizer, use_speed, steps, seed, early_stop=True, patience=100, min_delta=.001):
+    """Validate optimization mode, optimizer, budget, and early-stop settings."""
     if mode not in MODES:
         raise ValueError(f"Optimization mode must be one of {MODES}")
     if optimizer not in ("prodigy", "adamw"):
@@ -50,6 +50,7 @@ def validate_settings(mode, optimizer, use_speed, steps, seed, early_stop=True, 
 
 
 def settings(request, formats, probe=False):
+    """Resolve the optimization settings for the formats in a plan."""
     result = {"mode": request.optimization_mode, "optimizer": request.optimization_optimizer,
               "use_speed": request.optimization_use_speed, "steps": request.optimization_steps,
               "seed": request.optimization_seed, "tile_target_elements": TILE_ELEMENTS,
@@ -88,6 +89,7 @@ def settings(request, formats, probe=False):
 
 
 def optimizer_class(options):
+    """Load the optimizer class selected for Thorough rounding."""
     if options["optimizer"] == "adamw":
         from torch.optim import AdamW
         return AdamW
@@ -103,6 +105,7 @@ def optimizer_class(options):
 
 
 def optimizer_parameters(options):
+    """Build optimizer-specific learning parameters."""
     common = dict(lr=.05, betas=(.9, .99), eps=1e-8, weight_decay=0.)
     if options["optimizer"] == "prodigy":
         common.update(lr=1., d0=1e-4, use_schedulefree=False, use_speed=options["use_speed"],
@@ -111,6 +114,7 @@ def optimizer_parameters(options):
 
 
 def _rotate(weight, format, group):
+    """Rotate a tensor into the format's quantization basis when required."""
     if format not in ROTATED_FORMATS:
         return weight
     # Audited Kitchen helper; capability probes exercise this API and its layout.
@@ -133,6 +137,7 @@ def _units(params, format):
 
 
 def _expanded(units, shape, format, params):
+    """Broadcast scale units over their corresponding weight groups."""
     if format == "nvfp4":
         return (units * params.scale).repeat_interleave(16, dim=1)
     if format == "mxfp8":
@@ -143,6 +148,7 @@ def _expanded(units, shape, format, params):
 
 
 def _with_units(params, units, format):
+    """Return layout parameters with replacement quantization scales."""
     import comfy_kitchen as ck
     import torch
     if format == "nvfp4":
@@ -154,6 +160,7 @@ def _with_units(params, units, format):
 
 
 def _levels(format, device):
+    """Build the set of representable values for the export format."""
     import torch
     if format in ("int8_tensorwise", "int8_convrot", "convrot_w4a4"):
         return torch.arange(-7 if format == "convrot_w4a4" else -128,
@@ -166,12 +173,14 @@ def _levels(format, device):
 
 
 def _neighbors(values, levels):
+    """Find the representable values bracketing each target value."""
     import torch
     index = torch.searchsorted(levels, values.contiguous()).clamp(0, len(levels) - 1)
     return levels[(index - 1).clamp_min(0)], levels[index]
 
 
 def _nearest(values, levels, format):
+    """Round each value to its nearest representable level."""
     import torch
     if format in ("int8_tensorwise", "int8_convrot", "convrot_w4a4"):
         return values.round().clamp(float(levels[0]), float(levels[-1]))
@@ -183,6 +192,7 @@ def _nearest(values, levels, format):
 
 
 def _encode(values, format):
+    """Encode decoded levels in the format's packed representation."""
     import torch
     from comfy_kitchen.float_utils import pack_uint4
     if format == "convrot_w4a4":
@@ -197,6 +207,7 @@ def _encode(values, format):
 
 
 def _unit_error(decoded, target, format):
+    """Measure squared error for each independently scaled unit."""
     difference = (decoded - target).square()
     if format in ("nvfp4", "mxfp8"):
         return difference.reshape(target.shape[0], -1, 16 if format == "nvfp4" else 32).sum(-1)
@@ -206,6 +217,7 @@ def _unit_error(decoded, target, format):
 
 
 def _balanced(target, layout, qdata, params, format, checkpoint, ratios=SCALE_RATIOS):
+    """Select scales and codes that improve reconstruction error."""
     import torch
     units = _units(params, format)
     levels = _levels(format, target.device)
@@ -257,21 +269,24 @@ def _balanced_grouped(weight, layout, qdata, params, format, checkpoint, group_s
 
 
 def _objective(decoded, target, vectors):
+    """Measure weight and SVD-projected errors for learned rounding."""
     difference = decoded - target
     mse = difference.square().mean()
     return mse + (difference @ vectors).square().mean(), mse
 
 
 def _grouped_grid(params, bits):
-    """Return the symmetric code IDs and their actual INT8-decoded levels."""
+    """Return code IDs and their actual INT8-decoded levels."""
     import torch
-    if (params.codebook is not None or params.correction is not None or params.mma_packed
+    has_codebook = params.codebook is not None
+    if (has_codebook != (bits == 3) or params.correction is not None or params.mma_packed
             or params.group_size != 16 or params.convrot_groupsize != 256):
-        raise ValueError("Grouped rounding requires canonical symmetric uniform storage, group 16 and rotation 256")
-    # Kitchen's symmetric 6-bit quantizer uses codes 1..63 (levels -31..31).
-    first = 1 if bits == 6 else 0
+        raise ValueError("Grouped rounding requires canonical symmetric storage, group 16 and rotation 256")
+    # Kitchen reserves code 0 on the symmetric 5- and 6-bit grids.
+    first = 1 if bits in (5, 6) else 0
     codes = torch.arange(first, 1 << bits, device=params.scale.device, dtype=torch.int32)
-    levels = ((codes.float() - (1 << (bits - 1))) * params.scale.float().reshape(-1, 1))
+    values = params.codebook.float() if bits == 3 else codes.float() - (1 << (bits - 1))
+    levels = values * params.scale.float().reshape(-1, 1)
     levels = levels.round().clamp(-127, 127)
     levels *= params.s_channel.float()[:, None].expand_as(params.scale).reshape(-1, 1)
     return codes, levels
@@ -290,10 +305,11 @@ def _grouped_neighbors(target, params, bits):
 
 
 def _learn(target, original, layout, qdata, params, format, group, options, tile_seed, checkpoint, progress, observe):
+    """Optimize rounding choices for one tile and audit the result."""
     import torch
-    grouped = format in GROUPED_INT8_FORMATS
+    grouped = format in GROUPED_INT8_BITS
     if grouped:
-        bits = 4 if format == "asym_w4a8_int8" else 6
+        bits = GROUPED_INT8_BITS[format]
         lower, upper, lower_codes, upper_codes = _grouped_neighbors(target, params, bits)
         scale = torch.ones((), device=target.device)
     else:
@@ -322,6 +338,7 @@ def _learn(target, original, layout, qdata, params, format, group, options, tile
     started = time.monotonic()
 
     def event(status):
+        """Build a progress record for the current learned rounding step."""
         observe({"step": steps, "max_steps": options["steps"], "status": status,
                  "stop_reason": stop_reason if status == "completed" else None,
                  "best_objective": best_score, "balanced_objective": baseline_score,
@@ -441,6 +458,7 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
     output = {}
 
     def read(start, stop):
+        """Read and validate one FP32 optimization tile."""
         checkpoint(f"Read optimization rows {start}:{stop}")
         value = read_rows(start, stop).to(device=device, dtype=torch.float32)
         if not torch.isfinite(value).all():
@@ -485,7 +503,7 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
             del baseline_decoded
             if scalar:
                 _, codes, params = quantize_layout(weight, format, group, chosen_scale)
-            elif format in GROUPED_INT8_FORMATS:
+            elif format in GROUPED_INT8_BITS:
                 codes, params = _balanced_grouped(weight, layout, base_codes, base_params, format, checkpoint, group_scale_dtype)
             else:
                 target = _rotate(weight, format, group)
@@ -540,7 +558,12 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
             if set(state) != set(output):
                 raise ValueError("Optimized Kitchen serialization has missing or unexpected fields")
             for key, value in state.items():
-                destination = output[key] if value.ndim == 0 else output[key][start:start + value.shape[0]]
+                if key == name + "_codebook":
+                    if start and not torch.equal(output[key], value.cpu()):
+                        raise ValueError("Grouped codebook changed between row tiles")
+                    destination = output[key]
+                else:
+                    destination = output[key] if value.ndim == 0 else output[key][start:start + value.shape[0]]
                 if destination.shape != value.shape:
                     raise ValueError(f"Optimized storage alignment mismatch: {key}")
                 if value.element_size() == 1:

@@ -4,13 +4,15 @@ import math
 
 import torch
 
-from .optimization import GROUPED_INT8_FORMATS, _encode, _grouped_grid, _levels, _rotate, _units
+from .formats import GROUPED_INT8_BITS
+from .optimization import _encode, _grouped_grid, _levels, _rotate, _units
 
 
 TOKEN_TILE = 256
 
 
 def _inverse_factor(samples, device, checkpoint=lambda stage: None, *, format=None, group=256):
+    """Build the inverse factor used for column compensation."""
     width = samples.shape[1]
     hessian = torch.zeros((width, width), dtype=torch.float32, device=device)
     for batch in samples.split(TOKEN_TILE):
@@ -32,6 +34,7 @@ def _inverse_factor(samples, device, checkpoint=lambda stage: None, *, format=No
 
 
 def _round_columns(weight, factor, nearest, checkpoint, block_size=128):
+    """Round columns sequentially and propagate their residual error."""
     work = weight.clone()
     codes = torch.empty_like(work)
     for start in range(0, work.shape[1], block_size):
@@ -52,9 +55,11 @@ def _round_columns(weight, factor, nearest, checkpoint, block_size=128):
 
 
 def _fixed_grid(scales, levels, group_size):
+    """Build a nearest-level selector for a fixed quantization grid."""
     thresholds = (levels[1:] + levels[:-1]) * .5
 
     def nearest(value, index):
+        """Return the nearest fixed-grid value for each column element."""
         scale = scales[:, index // group_size]
         code = levels[torch.bucketize(value / scale.clamp_min(torch.finfo(torch.float32).tiny), thresholds)]
         code.masked_fill_(scale == 0, 0)
@@ -64,6 +69,7 @@ def _fixed_grid(scales, levels, group_size):
 
 
 def _projection_sse(samples, difference):
+    """Measure the squared projection error on captured inputs."""
     error = 0.
     for batch in samples.split(TOKEN_TILE):
         values = batch.to(device=difference.device, dtype=torch.float32) @ difference.T
@@ -72,6 +78,7 @@ def _projection_sse(samples, difference):
 
 
 def validate_samples(samples, width, name):
+    """Validate the dimensions and values of captured layer inputs."""
     if samples.ndim != 2 or samples.shape[1] != width or not len(samples) or not torch.isfinite(samples).all():
         raise ValueError(f"Invalid GPTQ activation matrix for {name}")
 
@@ -80,6 +87,7 @@ class CalibratedRounding:
     """Refine and audit each Balanced tile while retaining its original layout parameters."""
 
     def __init__(self, samples, shape, name, format, group, device, checkpoint):
+        """Prepare the activation-derived factor for calibrated rounding."""
         validate_samples(samples, shape[1], name)
         self.samples = samples
         self.format = format
@@ -89,18 +97,20 @@ class CalibratedRounding:
         self.sse = dict(balanced=0., gptq=0.)
 
     def refine(self, weight, layout, codes, params, balanced):
+        """Refine a tile and retain Balanced if calibration error fails to improve."""
         format = self.format
         rows, width = weight.shape
         target = _rotate(weight, format, self.group)
-        if format in GROUPED_INT8_FORMATS:
+        if format in GROUPED_INT8_BITS:
             from comfy_kitchen.tensor.w4a8_packed import _pack_codes
 
-            bits = 4 if format == "asym_w4a8_int8" else 6
+            bits = GROUPED_INT8_BITS[format]
             ids, levels = _grouped_grid(params, bits)
             levels = levels.reshape(rows, -1, len(ids)).transpose(0, 1).contiguous()
             thresholds = (levels[:, :, 1:] + levels[:, :, :-1]) * .5
 
             def nearest(value, index):
+                """Select code IDs and decoded levels for the current channel group."""
                 group = index // params.group_size
                 selected = torch.searchsorted(thresholds[group], value[:, None])
                 return ids[selected[:, 0]], levels[group].gather(1, selected)[:, 0]

@@ -14,6 +14,7 @@ GPTQ_ACTIVATIONS_KEY = "model_converter_gptq_activations"
 
 
 def unique_object(pairs):
+    """Reject duplicate keys while decoding a safetensors JSON object."""
     result = {}
     for key, value in pairs:
         if key in result:
@@ -23,6 +24,7 @@ def unique_object(pairs):
 
 
 def read_header(path):
+    """Read and validate the metadata and tensor offsets in a safetensors file."""
     path = Path(path)
     with path.open("rb") as stream:
         raw = stream.read(8)
@@ -57,6 +59,7 @@ def read_header(path):
 
 
 def inspect(source, with_metadata=False):
+    """Inspect and classify a local model source."""
     from .sources import resolve_local, safe_relative, SHARD
     source, shard_files = resolve_local(source)
     if source.name.endswith(".safetensors.index.json"):
@@ -125,6 +128,7 @@ class TensorReader:
     """
 
     def __init__(self, path, specs=None):
+        """Open an owned positional reader for the source tensor payload."""
         self.path = Path(path)
         self.specs = read_header(path)[0] if specs is None else specs
         self.stream = self.path.open("rb")
@@ -135,6 +139,7 @@ class TensorReader:
         self.data_start = 8 + struct.unpack("<Q", raw)[0]
 
     def get_tensor(self, name, start=None, stop=None):
+        """Read a full tensor or a contiguous interval of rows."""
         import torch
         spec = self.specs[name]
         names = {"F64": "float64", "F32": "float32", "F16": "float16", "BF16": "bfloat16",
@@ -159,9 +164,11 @@ class TensorReader:
         return value
 
     def __enter__(self):
+        """Enter the tensor reader context."""
         return self
 
     def __exit__(self, *args):
+        """Close the tensor reader when leaving its context."""
         self.stream.close()
 
 
@@ -169,6 +176,7 @@ class StreamWriter:
     """Spool tensors to disk; construct one standard file without a model-sized dict."""
 
     def __init__(self, output, work_dir=None, metadata=None):
+        """Create temporary output storage on the destination filesystem."""
         self.output = Path(output).resolve()
         if self.output.exists():
             raise FileExistsError(self.output)
@@ -185,6 +193,7 @@ class StreamWriter:
             self.header["__metadata__"] = dict(metadata)
 
     def add(self, name, tensor):
+        """Append one tensor and record its output offset."""
         import torch
         if name in self.header:
             raise ValueError(f"Output tensor collision: {name}")
@@ -200,6 +209,7 @@ class StreamWriter:
                              "data_offsets": [start, self.stream.tell()]}
 
     def finish(self, validate, cancelled, emit=lambda event: None):
+        """Validate and atomically publish the staged safetensors file."""
         self.stream.close()
         header = json.dumps(self.header, separators=(",", ":")).encode()
         header += b" " * (-len(header) % 8)
@@ -224,6 +234,7 @@ class StreamWriter:
         os.link(self.pending, self.output)
 
     def close(self):
+        """Close the spool and remove temporary storage owned by this writer."""
         self.stream.close()
         if self.temp is not None:
             self.temp.cleanup()

@@ -49,6 +49,7 @@ PROFILES = {
 
 
 def is_ming_design(tensors):
+    """Identify an audited Ming component design from its tensor keys."""
     if any(name in tensors for name in ("cap_pad_token", "x_pad_token", "dec_net.cond_embed.weight", "siglip_embedder.0.weight")):
         return False
     return (tensors.get("cap_embedder.1.weight", {}).get("shape") == [3840, 2560]
@@ -57,6 +58,7 @@ def is_ming_design(tensors):
 
 
 def matches(profile, tensors):
+    """Check the tensor signature for an engine-specific profile."""
     if not all(name in tensors for name in PROFILES[profile].anchors):
         return False
     if profile == MING:

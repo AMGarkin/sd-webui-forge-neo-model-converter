@@ -5,6 +5,7 @@ from pathlib import Path
 
 
 def clean_path(value):
+    """Normalize an input path entered or copied from the UI."""
     value = str(value or "").strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
         value = value[1:-1]
@@ -12,6 +13,7 @@ def clean_path(value):
 
 
 def resolve_source(value, base_dir=None, choices=()):
+    """Resolve a model source against the available roots and file choices."""
     value = clean_path(value)
     if not value:
         raise ValueError("Select a model or paste its file path first.")
@@ -36,6 +38,7 @@ def resolve_source(value, base_dir=None, choices=()):
 
 
 def resolve_output(value, source, base_dir=None):
+    """Resolve an explicit output location relative to its permitted base."""
     value = clean_path(value)
     if not value:
         raise ValueError("An output filename is required")
@@ -49,5 +52,6 @@ def resolve_output(value, source, base_dir=None):
 
 
 def absolute_paths(source, output, base_dir=None):
+    """Normalize source, output, and related paths for the worker."""
     source = resolve_source(source, base_dir)
     return source, resolve_output(output, source, base_dir)

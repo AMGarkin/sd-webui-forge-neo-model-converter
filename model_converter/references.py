@@ -50,6 +50,7 @@ LANGUAGE_STACK = re.compile(r"(?:^|\.)(?P<stack>(?:model\.)?language_model\.laye
 
 class ReferenceProtection:
     def __init__(self, profile, tensors, pruned=False, protect_model=True, use_profile_formats=True):
+        """Compose the Star, CTQ, and native rules for the requested profile."""
         self.profile = profile
         self.protect_model = protect_model
         self.use_profile_formats = use_profile_formats
@@ -71,7 +72,8 @@ class ReferenceProtection:
                 raise ValueError(f"Input does not match the {engine_profiles.PROFILES[profile].label} layout")
         elif profile != "universal" and not self.compact:
             raise ValueError(f"Unsupported model profile: {profile}")
-        self.star = CatalogProfile("star:" + star_name, pruned) if star_name else None
+        self.star = CatalogProfile("star:" + star_name, pruned,
+                                   tensors=tensors if profile == "star:Text-Encoder" else ()) if star_name else None
         self.filters = filters
         self.rules = []
         self.dynamic_blocks = {}
@@ -92,6 +94,7 @@ class ReferenceProtection:
 
     @staticmethod
     def _matches(name, filter_name, token):
+        """Check a CTQ token with the required canonical layout aliases."""
         if token in name:
             return True
         # Both audited hosts use blocks.* for Anima; CTQ's recipe uses
@@ -102,6 +105,7 @@ class ReferenceProtection:
         return False
 
     def protection(self, name, format=None):
+        """Return model-specific protection reasons for a tensor."""
         if not self.protect_model:
             return []
         if self.compact:
@@ -133,6 +137,7 @@ class ReferenceProtection:
         return reasons
 
     def format_override(self, name, format):
+        """Apply an enabled reference format override to an eligible weight."""
         if self.compact and self.use_profile_formats and name in compact.FORMATS:
             target = compact.FORMATS[name]
             return target, f"MiniMax Compact precision map: {name} -> {target}"
@@ -140,21 +145,26 @@ class ReferenceProtection:
 
     @property
     def format_overrides_available(self):
+        """Report whether the active recipe has per-layer format assignments."""
         return self.compact or bool(self.star and any(self.star.recipe.get(field) for field, _ in self.star.overrides))
 
     @property
     def extra_available(self):
+        """Report whether the active Star recipe defines extra protection."""
         return bool(self.star and self.star.recipe.get("pruned_extra_blacklist"))
 
     @property
     def extra_enabled(self):
+        """Report whether extra protection is available and active."""
         return bool(self.protect_model and self.extra_available and self.star.pruned)
 
     def check_format(self, format):
+        """Validate the target format against the active Star recipe."""
         if self.star:
             self.star.check_format(format)
 
     def details(self, tensors):
+        """Report effective protections, reference revisions, and precedence."""
         data, digest = ctq_data()
         return {"profile": self.profile, "model_protection_enabled": self.protect_model,
                 "compact": compact.details() if self.compact else None,
@@ -171,6 +181,7 @@ class ReferenceProtection:
                 "dtype_policy": "all protected tensors retain source dtype and values"}
 
     def star_details(self, tensors):
+        """Report the active Star recipe and its options."""
         if not self.star:
             return None
         return {**self.star.details(tensors), "protection_enabled": self.protect_model,
@@ -178,6 +189,7 @@ class ReferenceProtection:
                 "pruned_extra_protection": self.extra_enabled}
 
     def notes(self, tensors):
+        """Describe adaptations and diagnostics for the selected references."""
         if self.compact:
             return [compact.DESCRIPTION]
         source_notes = self.star.notes(tensors) if self.star else []
@@ -206,6 +218,7 @@ class ReferenceProtection:
     def warnings(self, tensors):
         # Attribution and precision descriptions belong in diagnostics. Only
         # mismatched recipes and unimplemented requested features are warnings.
+        """Return actionable warnings for mismatched or unsupported policy rules."""
         return [note for note in self.notes(tensors)
                 if ((self.protect_model and "no protection patterns matched" in note)
                     or (self.protect_model and "no model-specific protection patterns matched" in note)

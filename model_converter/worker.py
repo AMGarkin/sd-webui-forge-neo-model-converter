@@ -17,6 +17,7 @@ class Cancelled(Exception):
 
 
 def main():
+    """Run the converter command-line worker and emit protocol events."""
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=("plan", "convert", "capabilities"))
     parser.add_argument("--request", help="Path to a JSON Request")
@@ -33,10 +34,12 @@ def main():
     faulthandler.enable(file=sys.stderr)
 
     def emit(event):
+        """Write one JSON Lines worker event to the protocol stream."""
         protocol.write(json.dumps(event, ensure_ascii=True) + "\n")
         protocol.flush()
 
     def cancelled():
+        """Raise a cancellation exception when the job marker is present."""
         if args.cancel_file and Path(args.cancel_file).exists():
             raise Cancelled("Conversion cancelled; no incomplete checkpoint was published")
 

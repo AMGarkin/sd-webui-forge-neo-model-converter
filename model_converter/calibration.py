@@ -27,6 +27,7 @@ def source_digest(entries, cancelled=lambda: None):
 
 
 def inspect_activations(path, entries):
+    """Validate an activation artifact against the conversion source and selected layers."""
     header, metadata = read_header(path)
     digest = metadata.get("source_sha256", "")
     if metadata.get(GPTQ_ACTIVATIONS_KEY) != "1" or not re.fullmatch(r"[0-9a-f]{64}", digest):

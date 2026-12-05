@@ -11,7 +11,8 @@ import tempfile
 import shutil
 import errno
 
-from .backend import FORMATS, capabilities, quantize, quantize_nvfp4_tiled, NVFP4_TILE_ELEMENTS, versions
+from .backend import (FORMATS, capabilities, quantize_tiled, quantize_nvfp4_tiled,
+                      NVFP4_TILE_ELEMENTS, STANDARD_TILE_ELEMENTS, versions)
 from .io import inspect, read_header, StreamWriter, TensorReader, SIZES
 from .formats import PRECISION_DTYPES, UNQUANTIZED_FORMATS
 from . import compact
@@ -23,7 +24,7 @@ from .profile_registry import profile_label
 from .paths import clean_path, absolute_paths
 from .devices import normalize_device, resolve_device
 from .optimization import DEFAULT_STEPS, validate_settings, settings as optimization_settings, quantize_optimized
-from .formats import (ROTATED_FORMATS, ADJUSTABLE_ROTATED_FORMATS, CONVROT_GROUP_SIZES,
+from .formats import (ROTATED_FORMATS, ADJUSTABLE_ROTATED_FORMATS, CONVROT_GROUP_SIZES, GROUPED_INT8_BITS,
                       resolve_convrot_group, export_engine, payload_bytes, quantization_config, storage_contract)
 
 
@@ -67,6 +68,7 @@ class Request:
     calibration: str = ""
 
     def __post_init__(self):
+        """Normalize request fields and validate conversion settings."""
         self.source = clean_path(self.source)
         self.output = clean_path(self.output)
         self.calibration = clean_path(self.calibration)
@@ -88,6 +90,7 @@ class Request:
 
 
 def plan(request, probe=True, emit=lambda e: None, cancelled=lambda: None):
+    """Build a conversion plan for a local or remote source."""
     cancelled()
     if request.source_kind == "huggingface":
         optimization_settings(request, (), probe)
@@ -101,6 +104,7 @@ def plan(request, probe=True, emit=lambda e: None, cancelled=lambda: None):
 
 
 def _plan_local(request, probe=True):
+    """Inspect local tensors and resolve the complete export plan."""
     request = Request(**asdict(request))
     request.source, request.output = absolute_paths(request.source, request.output)
     requested_device = request.device
@@ -217,7 +221,7 @@ def _plan_local(request, probe=True):
         policy_warnings.append(f"{packing_limits} matrices kept in source precision: independent packing dimensions still apply (INT4: 64, W4A8: 16, W6A8: 32).")
     fixed_groups = [fmt for fmt in format_counts if fmt in ROTATED_FORMATS and fmt not in ADJUSTABLE_ROTATED_FORMATS]
     if fixed_groups and (request.dynamic_convrot or request.convrot_group_size != 256):
-        policy_warnings.append("W4A8/W6A8 retain ConvRot group 256: the audited target CUDA loaders reject other groups. Adjustable groups apply only to INT8 ConvRot and INT4 ConvRot.")
+        policy_warnings.append("Grouped W3A8/W4A8/W5A8/W6A8 retain ConvRot group 256 for compatibility with the target CUDA loaders. Adjustable groups apply only to INT8 ConvRot and INT4 ConvRot.")
     if request.pruned_protection and not references.extra_enabled:
         policy_warnings.append("Extra protection is inactive: " + ("model-specific protection is disabled." if not request.protect_model
                                else "this profile defines no extra protection rules."))
@@ -257,6 +261,8 @@ def _plan_local(request, probe=True):
             "export_engine": "safetensors streaming (no quantization)" if not engines else next(iter(engines.values())) if len(set(engines.values())) == 1 else "mixed Kitchen engines",
             "export_engines": engines,
             "source_reader": "owned CPU buffers from positional reads",
+            "standard_processing": {"row_tile_target_elements": STANDARD_TILE_ELEMENTS,
+                                    "microscale_row_alignment": 128} if request.optimization_mode == "standard" and format_counts else None,
             "nvfp4_processing": {"passes": 2, "global_scale": True, "tile_target_elements": NVFP4_TILE_ELEMENTS,
                                   "row_alignment": 128} if "nvfp4" in format_counts else None,
             "estimated_payload_bytes": estimate, "largest_input_tensor_bytes": max(
@@ -271,6 +277,7 @@ def _plan_local(request, probe=True):
 
 
 def _plan_layers(request, tensors, references, native):
+    """Select an action, storage format, and estimated size for each tensor."""
     precision = PrecisionPolicy(request, tensors)
     entries = []
     estimate = 0
@@ -291,7 +298,9 @@ def _plan_layers(request, tensors, references, native):
         group_size = None
         selected, reason = universal_selection(name, spec, "float8_e4m3fn",
                                                 minimum_dimension=(8 if native else 64) if request.protect_layers else 1,
-                                                protect_general=request.protect_general, protect_lookup=request.protect_layers)
+                                                protect_general=request.protect_general and not (
+                                                    request.protect_model and references.star and references.star.internal_output(name)),
+                                                protect_lookup=request.protect_layers)
         protections = references.protection(name)
         if protections:
             selected, reason = False, protections[0]
@@ -337,7 +346,7 @@ def _plan_layers(request, tensors, references, native):
             reason = f"Preserve matrix whose input width is not divisible by packing group {packing} for {layer_format}"
         size = spec["data_offsets"][1] - spec["data_offsets"][0]
         group_scale_dtype = None
-        if selected and layer_format in ("asym_w4a8_int8", "w6a8_int8"):
+        if selected and layer_format in GROUPED_INT8_BITS:
             group_scale_dtype = "F8_E4M3" if references.compact and request.use_profile_formats else "F32"
         if selected:
             size = payload_bytes(layer_format, shape, group_scale_dtype or "F32")
@@ -353,6 +362,7 @@ def _plan_layers(request, tensors, references, native):
 
 
 def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambda event: None):
+    """Verify checkpoint metadata, storage shapes, and scale payloads before publication."""
     import torch
     from safetensors import safe_open
     header, metadata = read_header(path)
@@ -365,6 +375,16 @@ def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambd
     layers = conversion_plan["layers"]
     last_update = 0.
     with TensorReader(path) as reader:
+        def tiles(key, shape):
+            """Read output tensors in bounded validation slices."""
+            if not shape or math.prod(shape) <= STANDARD_TILE_ELEMENTS:
+                yield reader.get_tensor(key)
+                return
+            rows = max(1, STANDARD_TILE_ELEMENTS // math.prod(shape[1:]))
+            for start in range(0, shape[0], rows):
+                cancelled()
+                yield reader.get_tensor(key, start, min(start + rows, shape[0]))
+
         for index, entry in enumerate(layers):
             cancelled()
             now = time.monotonic()
@@ -377,7 +397,7 @@ def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambd
             if entry["action"] in ("preserve", "cast"):
                 if header[name]["shape"] != shape or header[name]["dtype"] != entry.get("output_dtype", entry["dtype"]):
                     raise ValueError(f"Exported tensor changed structure: {name}")
-                if entry["action"] == "cast" and not torch.isfinite(reader.get_tensor(name)).all():
+                if entry["action"] == "cast" and any(not torch.isfinite(value).all() for value in tiles(name, shape)):
                     raise ValueError(f"Non-finite output tensor: {name}")
                 continue
             module = name.removesuffix("weight")
@@ -395,19 +415,26 @@ def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambd
                 expected.add(key)
                 if header.get(key, {}).get("shape") != spec["shape"] or header.get(key, {}).get("dtype") != spec["dtype"]:
                     raise ValueError(f"Invalid storage shape or dtype: {key}")
-                value = reader.get_tensor(key)
-                if not torch.isfinite(value.float()).all():
-                    raise ValueError(f"Non-finite output tensor: {key}")
-                if suffix:
-                    if format == "mxfp8" and (value == 255).any():
-                        raise ValueError(f"Invalid E8M0 scale encoding: {key}")
-                    if (value.float() < 0).any() or (suffix == "_scale_2" and not (value > 0).all()):
-                        raise ValueError(f"Invalid scale: {key}")
+                if not suffix and spec["dtype"] in ("I8", "U8"):
+                    continue
+                for value in tiles(key, spec["shape"]):
+                    numeric = value.float()
+                    if not torch.isfinite(numeric).all():
+                        raise ValueError(f"Non-finite output tensor: {key}")
+                    if suffix == "_codebook":
+                        if not (value[1:] > value[:-1]).all() or not torch.equal(value, -value.flip(0)):
+                            raise ValueError(f"Invalid symmetric codebook: {key}")
+                    elif suffix:
+                        if format == "mxfp8" and (value == 255).any():
+                            raise ValueError(f"Invalid E8M0 scale encoding: {key}")
+                        if (numeric < 0).any() or (suffix == "_scale_2" and not (numeric > 0).all()):
+                            raise ValueError(f"Invalid scale: {key}")
     if set(header) != expected:
         raise ValueError("Unexpected or missing output tensors")
 
 
 def convert(request, emit=lambda event: None, cancelled=lambda: None, work_dir=None):
+    """Convert the requested source and publish the validated checkpoint atomically."""
     from .huggingface import Acquisition, local_lease
     if not request.allow_experimental:
         raise ValueError("Explicit experimental opt-in required until whole-model validation is recorded")
@@ -422,6 +449,7 @@ def convert(request, emit=lambda event: None, cancelled=lambda: None, work_dir=N
             prepared = acquisition.prepare()
             # Download occupies the first 20 percent; conversion stays monotonic.
             def progress(event):
+                """Map local conversion progress into the remote-source job range."""
                 if event.get("event") == "progress":
                     event = {**event, "fraction": .2 + .8 * event.get("fraction", 0)}
                 emit(event)
@@ -450,6 +478,7 @@ def convert(request, emit=lambda event: None, cancelled=lambda: None, work_dir=N
 
 
 def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, work_dir=None, defer_report=False):
+    """Run a local conversion from canonical rows through validated publication."""
     import torch
     if not request.allow_experimental:
         raise ValueError("Explicit experimental opt-in required until whole-model validation is recorded")
@@ -490,6 +519,7 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
             raise ValueError("GPTQ activations were captured for different source weights.")
 
         def check_calibration():
+            """Verify that the activation file still has its original identity."""
             stat = calibration_path.stat()
             if (stat.st_size, stat.st_mtime_ns) != calibration_identity:
                 raise ValueError("GPTQ activation file changed during conversion.")
@@ -504,6 +534,7 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
             stage = "read"
             last_step_event = 0.
             def checkpoint(operation):
+                """Check cancellation and emit throttled tensor progress."""
                 nonlocal last_step_event
                 cancelled()
                 if operation.startswith(("Thorough learned rounding", "GPTQ column compensation")):
@@ -513,6 +544,7 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                     last_step_event = now
                 emit({"event": "tensor", "name": entry["name"], "shape": entry["shape"], "operation": operation})
             def optimization_progress(fraction, phase):
+                """Translate layer optimization progress into job progress."""
                 size = entry["data_offsets"][1] - entry["data_offsets"][0]
                 emit({"event": "progress", "phase": phase,
                       "fraction": .85 * (completed_bytes + fraction * size) / max(total_bytes, 1),
@@ -550,17 +582,19 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                     result, mse = quantize_nvfp4_tiled(
                         lambda start, stop: reader.get_tensor(entry["name"], start, stop),
                         entry["shape"], entry["name"], request.device, checkpoint)
+                elif entry["action"] == "quantize":
+                    stage = "quantize"
+                    result, mse = quantize_tiled(
+                        lambda start, stop: reader.get_tensor(entry["name"], start, stop),
+                        entry["shape"], entry["name"], layer_format, request.device, checkpoint,
+                        convrot_group_size=entry.get("convrot_group_size") or 256,
+                        group_scale_dtype=entry.get("group_scale_dtype") or "F32")
                 else:
                     tensor = reader.get_tensor(entry["name"])
                     checkpoint("Check source values")
                     if not torch.isfinite(tensor).all():
                         raise ValueError(f"Non-finite source tensor: {entry['name']}")
-                    if entry["action"] == "quantize":
-                        stage = "quantize"
-                        result, mse = quantize(tensor, entry["name"], layer_format, request.device, checkpoint,
-                                               convrot_group_size=entry.get("convrot_group_size") or 256,
-                                               group_scale_dtype=entry.get("group_scale_dtype") or "F32")
-                    elif entry["action"] == "cast":
+                    if entry["action"] == "cast":
                         stage = "cast"
                         checkpoint(f"Cast tensor to {request.format.upper()}")
                         tensor = tensor.to(torch.bfloat16 if entry["output_dtype"] == "BF16" else torch.float16)
@@ -632,6 +666,7 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
 
 
 def _publish_report(report, work_dir=None):
+    """Publish the conversion report without overwriting an existing report."""
     report_path = Path(report["plan"]["request"]["output"] + ".report.json")
     # Report publication is a separate transaction. Any failure remains an error,
     # even though the already validated checkpoint may have been published.

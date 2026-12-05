@@ -6,10 +6,11 @@ import platform
 from contextlib import nullcontext
 from .devices import resolve_device
 from .formats import (FORMATS, MICROSCALED_FORMATS, ADJUSTABLE_ROTATED_FORMATS,
-                      export_engine, quantization_config, resolve_convrot_group)
+                      GROUPED_INT8_BITS, export_engine, quantization_config, resolve_convrot_group, storage_contract)
 
 
-NVFP4_TILE_ELEMENTS = 1024 * 1024
+STANDARD_TILE_ELEMENTS = 1024 * 1024
+NVFP4_TILE_ELEMENTS = STANDARD_TILE_ELEMENTS
 
 
 def quantize_nvfp4_tiled(read_rows, shape, name, device, checkpoint=lambda stage: None,
@@ -24,7 +25,6 @@ def quantize_nvfp4_tiled(read_rows, shape, name, device, checkpoint=lambda stage
     import torch
     from comfy_kitchen.float_utils import F4_E2M1_MAX, F8_E4M3_MAX
     from comfy_kitchen.tensor import QuantizedTensor
-    from .formats import storage_contract
 
     n, k = shape
     rows_per_tile = max(128, tile_elements // k // 128 * 128)
@@ -70,6 +70,7 @@ def quantize_nvfp4_tiled(read_rows, shape, name, device, checkpoint=lambda stage
 
 
 def quantize(weight, name, format, device, checkpoint=lambda stage: None, convrot_group_size=256, group_scale_dtype="F32"):
+    """Quantize one weight and serialize its canonical tensors."""
     import comfy_kitchen as ck
     resolve_convrot_group(1024, convrot_group_size)
     if format not in ADJUSTABLE_ROTATED_FORMATS and convrot_group_size != 256:
@@ -78,7 +79,76 @@ def quantize(weight, name, format, device, checkpoint=lambda stage: None, convro
         return _quantize(weight, name, format, device, checkpoint, convrot_group_size, group_scale_dtype)
 
 
-def _quantize(weight, name, format, device, checkpoint, convrot_group_size, group_scale_dtype):
+def quantize_tiled(read_rows, shape, name, format, device, checkpoint=lambda stage: None,
+                   convrot_group_size=256, group_scale_dtype="F32", tile_elements=STANDARD_TILE_ELEMENTS):
+    """Quantize row tiles while keeping only the packed layer and one working tile in memory."""
+    import comfy_kitchen as ck
+    import torch
+
+    resolve_convrot_group(1024, convrot_group_size)
+    if format not in ADJUSTABLE_ROTATED_FORMATS and convrot_group_size != 256:
+        raise ValueError(f"{format} does not support adjustable ConvRot groups in the target CUDA loader")
+    if format == "nvfp4":
+        return quantize_nvfp4_tiled(read_rows, shape, name, device, checkpoint, tile_elements)
+    n, k = shape
+    alignment = 128 if format == "mxfp8" else 1
+    rows = max(alignment, tile_elements // k // alignment * alignment)
+    if n <= rows:
+        return quantize(read_rows(0, n), name, format, device, checkpoint, convrot_group_size, group_scale_dtype)
+
+    scale = None
+    if format.startswith("float8_") or format == "int8_tensorwise":
+        maximum = 0.
+        for start in range(0, n, rows):
+            stop = min(start + rows, n)
+            checkpoint(f"Scan {format} global scale, rows {start}:{stop}")
+            tile = read_rows(start, stop).to(device=device, dtype=torch.float32)
+            if not torch.isfinite(tile).all():
+                raise ValueError(f"Non-finite source weight: {name}")
+            maximum = max(maximum, tile.abs().amax().item())
+            del tile
+        sample = torch.tensor([[-maximum, maximum]], device=device, dtype=torch.float32)
+        _, _, params = quantize_layout(sample, format)
+        scale = params.scale
+
+    specs = storage_contract(format, shape, group_scale_dtype)
+    config_key = name.removesuffix("weight") + "comfy_quant"
+    output = {}
+    squared_error = 0.
+    with ck.use_backend("eager") if format == "mxfp8" else nullcontext():
+        for start in range(0, n, rows):
+            stop = min(start + rows, n)
+            checkpoint(f"Quantize {format}, rows {start}:{stop}")
+            state, mse = _quantize(read_rows(start, stop), name, format, device, checkpoint,
+                                   convrot_group_size, group_scale_dtype, scale)
+            squared_error += mse * (stop - start) * k
+            config = state.pop(config_key)
+            if set(state) != {name + suffix for suffix in specs}:
+                raise ValueError("Tiled Kitchen serialization has missing or unexpected fields")
+            if not start:
+                output[config_key] = config
+            tile_specs = storage_contract(format, (stop - start, k), group_scale_dtype)
+            for suffix, spec in specs.items():
+                key = name + suffix
+                value = state[key].cpu()
+                if list(value.shape) != tile_specs[suffix]["shape"]:
+                    raise ValueError(f"Tiled storage shape mismatch: {key}")
+                if not spec["shape"] or suffix == "_codebook":
+                    if start and not torch.equal(output[key], value):
+                        raise ValueError(f"Tiled storage field changed between row tiles: {key}")
+                    output[key] = value
+                else:
+                    if not start:
+                        output[key] = torch.empty(spec["shape"], dtype=value.dtype, device="cpu")
+                    if output[key].dtype != value.dtype:
+                        raise ValueError(f"Tiled storage dtype changed between row tiles: {key}")
+                    output[key][start:start + len(value)].view(torch.uint8).copy_(value.view(torch.uint8))
+            del state, value
+    return output, squared_error / (n * k)
+
+
+def _quantize(weight, name, format, device, checkpoint, convrot_group_size, group_scale_dtype, scale=None):
+    """Encode and measure one matrix or a row tile with an optional shared scale."""
     import torch
     from comfy_kitchen.tensor import QuantizedTensor
 
@@ -88,7 +158,7 @@ def _quantize(weight, name, format, device, checkpoint, convrot_group_size, grou
         raise ValueError(f"Non-finite source weight: {name}")
     config = quantization_config(format, convrot_group_size)
     checkpoint("Kitchen quantization")
-    layout, qdata, params = quantize_layout(weight, format, convrot_group_size, group_scale_dtype=group_scale_dtype)
+    layout, qdata, params = quantize_layout(weight, format, convrot_group_size, scale, group_scale_dtype)
     quant = QuantizedTensor(qdata, layout.__name__, params)
     checkpoint("Serialize quantized tensors")
     result = quant.state_dict(name)
@@ -126,14 +196,19 @@ def quantize_layout(weight, format, convrot_group_size=256, scale=None, group_sc
         rotated = format == "int8_convrot"
         layout_name = "TensorWiseINT8Layout"
         kwargs = dict(per_channel=rotated, convrot=rotated, convrot_groupsize=convrot_group_size, scale=scale)
-    elif format in ("asym_w4a8_int8", "w6a8_int8"):
+    elif format in GROUPED_INT8_BITS:
         if group_scale_dtype not in ("F32", "F8_E4M3"):
             raise ValueError("Grouped scale dtype must be F32 or F8_E4M3")
         layout_name = "AsymW4A8Int8Layout"
         kwargs = dict(group_size=16, convrot_groupsize=256, symmetric=True,
-                      bits=4 if format == "asym_w4a8_int8" else 6, codebook=False,
+                      bits=GROUPED_INT8_BITS[format], codebook=format == "w3a8_int8",
                       scale_dtype=torch.float8_e4m3fn if group_scale_dtype == "F8_E4M3" else torch.float32,
                       stochastic_rounding=0, scale_search=False)
+        if format == "w3a8_int8":
+            from comfy_kitchen.tensor.w4a8_packed import default_w4a8_codebook
+
+            # Keep one table across all row tiles and scale-search candidates.
+            kwargs["codebook_tensor"] = default_w4a8_codebook(8, device=weight.device)
     elif format == "convrot_w4a4":
         layout_name = "TensorCoreConvRotW4A4Layout"
         kwargs = dict(convrot_groupsize=convrot_group_size, quant_group_size=64, stochastic_rounding=0, linear_dtype="int4")
@@ -154,6 +229,7 @@ def quantize_layout(weight, format, convrot_group_size=256, scale=None, group_sc
 
 
 def capabilities(device="cpu", formats=None, convrot_groups=None, group_scale_dtypes=None):
+    """Probe the requested Kitchen formats and storage options on a device."""
     device = resolve_device(device)
     result = {}
     for format in (FORMATS if formats is None else formats):
@@ -163,8 +239,18 @@ def capabilities(device="cpu", formats=None, convrot_groups=None, group_scale_dt
             for group in groups:
                 width = max(256, group)
                 sample = torch.linspace(-1, 1, 16 * width).reshape(16, width)
-                quantize(sample, "probe.weight", format, device, convrot_group_size=group,
-                         group_scale_dtype=(group_scale_dtypes or {}).get(format, "F32"))
+                scale_dtype = (group_scale_dtypes or {}).get(format, "F32")
+                state, _ = quantize(sample, "probe.weight", format, device, convrot_group_size=group,
+                                    group_scale_dtype=scale_dtype)
+                if format in ("w3a8_int8", "w5a8_int8"):
+                    dtypes = {"I8": torch.int8, "F32": torch.float32, "F8_E4M3": torch.float8_e4m3fn}
+                    expected = storage_contract(format, sample.shape, scale_dtype)
+                    if set(state) != {"probe.comfy_quant", *("probe.weight" + suffix for suffix in expected)}:
+                        raise ValueError("Kitchen serialization fields differ from the loader contract")
+                    for suffix, spec in expected.items():
+                        tensor = state["probe.weight" + suffix]
+                        if list(tensor.shape) != spec["shape"] or tensor.dtype != dtypes[spec["dtype"]]:
+                            raise ValueError(f"Kitchen storage differs from the loader contract for weight{suffix}")
             result[format] = {"available": True, "reason": "Kitchen quantize/serialize/dequantize probe passed",
                               "export_engine": export_engine(format), "convrot_groups": list(groups),
                               "group_scale_dtype": (group_scale_dtypes or {}).get(format, "F32")}
@@ -174,6 +260,7 @@ def capabilities(device="cpu", formats=None, convrot_groups=None, group_scale_dt
 
 
 def versions():
+    """Report dependency versions and pinned loader references."""
     result = {"python": platform.python_version(), "converter": "0.1.0.dev0",
               "comfy_contract_reference": "e9afbccc2669677076feb08e52658f129cd8c12b",
               "layer_loader_test_reference": "860a7fdc7772bcb53f74a675d0592d89f94fa265",

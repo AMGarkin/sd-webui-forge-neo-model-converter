@@ -61,6 +61,7 @@ DIFFUSION_SIGNATURES = {
 
 
 def detect_diffusion_profile(tensors):
+    """Detect a diffusion model family from its tensor signature."""
     normalized = {key.removeprefix("model.diffusion_model.").removeprefix("diffusion_model.").removeprefix("net."): spec
                   for key, spec in tensors.items()}
     keys = set(normalized)
@@ -81,6 +82,7 @@ def detect_diffusion_profile(tensors):
 
 
 def detect_text_profile(keys, config):
+    """Detect a text encoder profile using tensor keys and config hints."""
     if {"language_model.model.layers.0.self_attn.q_proj.weight", "vision_tower.patch_conv.weight",
         "multi_modal_projector.patch_merger.merging_layer.weight"} <= keys:
         return "ctq:mistral"

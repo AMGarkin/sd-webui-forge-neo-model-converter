@@ -88,8 +88,14 @@ retained weights, the normal detailed layer plan is available.
 
 ### Output formats
 
-All nine quantized formats support Standard, Balanced and Thorough; individual
-layers must still satisfy format dimensions and loader requirements.
+All quantized formats support Standard, Balanced and Thorough. Individual
+layers must satisfy format dimensions and loader requirements.
+
+Standard quantization processes large matrices in row tiles. FP8, tensorwise
+INT8 and NVFP4 use a shared scale across all tiles. NVFP4 and MXFP8 align
+internal tile boundaries to 128 rows for canonical block-scale storage.
+The worker keeps the packed output for one layer in CPU memory while
+processing its tiles.
 
 | UI format | Filename suffix | Storage |
 | --- | --- | --- |
@@ -98,13 +104,22 @@ layers must still satisfy format dimensions and loader requirements.
 | INT8 | `int8` | Tensorwise INT8 |
 | INT8 ConvRot | `int8_convrot` | Rotated INT8 with row scales |
 | INT4 ConvRot (W4A4) | `w4a4_convrot` | Packed INT4 with row scales |
+| W3A8 | `w3a8_convrot` | Grouped 3-bit codes with a shared eight-value codebook and INT8 reconstruction |
 | W4A8 | `w4a8_convrot` | Symmetric grouped 4-bit codes with INT8 reconstruction |
+| W5A8 | `w5a8_convrot` | Symmetric grouped 5-bit codes with INT8 reconstruction |
 | W6A8 | `w6a8_convrot` | Symmetric grouped 6-bit codes with INT8 reconstruction |
 | NVFP4 | `nvfp4` | Packed FP4, FP8 block scales and an FP32 global scale |
 | MXFP8 | `mxfp8` | FP8 weights and E8M0 block scales |
 | BF16 (dtype conversion) | `bf16` | Floating tensors cast to BF16; no quantization metadata |
 | FP16 (dtype conversion) | `fp16` | Floating tensors cast to FP16; no quantization metadata |
 | Original precision (no quantization) | `original` | Original dtypes; no quantization metadata |
+
+W3A8 and W5A8 require Kitchen APIs tested with comfy-kitchen 0.2.42 and a loader
+that registers `w3a8_int8` and `w5a8_int8`. W3A8 uses Kitchen's default
+eight-value codebook for the whole layer, including across optimization tiles.
+Both formats passed synthetic layer loading and forward checks in Forge Neo
+and ComfyUI 0.47.0 on CPU and CUDA. Full-model loading and generation remain
+unverified for these two formats.
 
 There is no single best format for all models. Lower bit widths can reduce size
 further but change generation more. Protected weights stay in source precision,
@@ -256,7 +271,7 @@ applicable. There is no prompt/image or captured-activation calibration. Thoroug
 keeps the best hard-rounded candidate only when this objective improves and
 original-basis weight MSE is at most 105% of Balanced's. Ordinary MSE can therefore
 be slightly higher than Balanced. A binary regularizer ramps over
-`min(maximum steps, 400)`; larger caps extend that trajectory. W4A8/W6A8 fitting
+`min(maximum steps, 400)`; larger caps extend that trajectory. Grouped W3A8 through W6A8 fitting
 includes their rounded/clamped INT8 decode grid.
 
 Weight MSE, SVD objective and image quality are different measures. Lower objective
@@ -269,7 +284,7 @@ missing APIs and invalid output fail rather than changing format/device/budget.
 
 Choose a quantized **Output format** and **GPTQ (calibrated)** in the Model
 Converter tab. Supported formats are FP8 E4M3FN, FP8 E5M2, INT8, INT8 ConvRot,
-W4A8 ConvRot, W6A8 ConvRot, INT4 ConvRot (W4A4), NVFP4 and MXFP8. BF16, FP16
+W3A8 through W6A8 ConvRot, INT4 ConvRot (W4A4), NVFP4 and MXFP8. BF16, FP16
 and Original precision use Standard.
 
 1. In Forge, select the original standalone encoder under **VAE / Text Encoder**.
@@ -280,7 +295,7 @@ and Original precision use Standard.
 3. Keep **Built-in image prompts** to calibrate offline with 32 examples.
    Choose **Hugging Face dataset** to use text from a public dataset with a
    Data Studio preview. The field starts with the
-   [Prompts-for-txt-image dataset](https://huggingface.co/datasets/UnfilteredAI/Prompts-for-txt-image).
+   [T2I-Prompts-3M dataset](https://huggingface.co/datasets/Lakonik/t2i-prompts-3m).
    Paste a dataset ID or URL to change it. A Data Studio URL can pick a split.
    Add `?column=NAME` if automatic text-column selection is ambiguous.
    The capture uses up to 32 excerpts. General text corpora and image prompts
@@ -309,7 +324,7 @@ GPTQ keeps each format's Balanced scales and packed layout. ConvRot uses
 the same rotation for calibration inputs and weight rounding. The worker
 decodes each candidate to audit layer-output MSE on the original captured
 inputs and keeps Balanced where the candidate fails to improve that metric.
-W4A8 and W6A8 use this converter's symmetric grouped grids. The scope of
+W3A8 through W6A8 use symmetric grouped grids with the stored codebook for W3A8. The scope of
 automatic capture depends on what the loaded Forge conditioning workflow
 exposes. A successful export adds structural validation. Check the target
 loader for the model's particular architecture. For large input widths, the
@@ -372,6 +387,19 @@ Z-Image, Anima, Qwen3 and SenseNova 8B MoT. Qwen3-VL signatures select the Qwen
 VLM policy.
 FLUX.2/Klein with W4A8/W6A8 selects include-MLP; other formats use the BFL policy.
 A manual policy takes priority.
+
+**Kandinsky ImageSR 2.0** selects the six attention and feed-forward projections
+per visual block and preserves the baked tables, patch embedding and final
+projection. Use **INT8 ConvRot**, fixed group 256, with a matching ImageSR
+checkpoint and the KandinskySR loader in ComfyUI. Start with a BF16 file
+prepared for that loader, with its architecture and baked timestep metadata.
+The profile selects the same 300 matrices as the inspected INT8 ConvRot release.
+
+The manually selected **Text encoder** policy recognizes Qwen3-VL checkpoints
+with visual deepstack keys and without linear-attention keys. The variant
+protects the vision tower and `mtp.fc`. The **Text encoder HQ** and
+**Text encoder MaxQ** policies also protect `mtp.fc`. Embedding lookup tables
+retain their source precision.
 
 Universal selects eligible FP32/FP16/BF16 `*.weight` matrices with both dimensions
 at least 64. Validated native policies allow dimensions from 8. Default protections
@@ -527,9 +555,9 @@ per layer between the selected minimum and 1024. Minimum 256 does not recover wi
 1152; minimum 64 can. INT8 widths such as 4304 can use minimum 16. Actual groups/
 counts appear in results/reports.
 
-INT4 independently requires width divisible by 64. W4A8/W6A8 retain rotation 256
-because audited CUDA loaders reject others; scale groups are 16. W6A8 also needs
-width divisible by 32. Other formats/original export ignore these controls.
+INT4 independently requires width divisible by 64. Grouped W3A8 through W6A8
+use rotation groups of 256 and scale groups of 16. Other formats and original
+precision ignore these controls.
 Smaller/dynamic groups can make more matrices eligible but do not prove quality
 improvement or bypass layer protections.
 
@@ -668,7 +696,8 @@ Example local request:
 Unlike the UI, the worker needs an explicit output filename and existing parent.
 Relative directories use the invocation directory; bare local output filenames
 remain source-relative. Format IDs: `float8_e4m3fn`, `float8_e5m2`,
-`int8_tensorwise`, `int8_convrot`, `convrot_w4a4`, `asym_w4a8_int8`, `w6a8_int8`,
+`int8_tensorwise`, `int8_convrot`, `convrot_w4a4`, `w3a8_int8`, `asym_w4a8_int8`,
+`w5a8_int8`, `w6a8_int8`,
 `nvfp4`, `mxfp8`, `bf16`, `fp16`, `original`.
 
 Mode IDs: `standard`, `balanced`, `thorough`; optimizer IDs: `adamw`, `prodigy`.

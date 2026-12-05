@@ -34,10 +34,12 @@ def cleanup_owned(folder):
 
 class Jobs:
     def __init__(self):
+        """Initialize the registry of active conversion workers."""
         self.jobs = {}
         self.lock = threading.Lock()
 
     def start(self, request, command, temp_dir=None):
+        """Start a worker and register its supervisor state."""
         if command not in ("plan", "convert"):
             raise ValueError("Invalid worker command")
         request = Request(**asdict(request))
@@ -102,6 +104,7 @@ class Jobs:
             self.jobs[job_id] = job
 
         def collect():
+            """Collect worker events and release finished process resources."""
             terminal = None
             try:
                 for line in process.stdout:
@@ -239,12 +242,14 @@ class Jobs:
         return job_id
 
     def snapshot(self, job_id):
+        """Read a consistent UI snapshot of a worker job."""
         with self.lock:
             job = self.jobs[job_id]
             return {key: (list(value) if isinstance(value, list) else value)
                     for key, value in job.items() if key not in ("root", "process")}
 
     def cancel(self, job_id):
+        """Request cancellation of a running job."""
         with self.lock:
             job = self.jobs.get(job_id)
             if job and not job["done"] and job["process"].poll() is None:
@@ -252,6 +257,7 @@ class Jobs:
                 job["cancel_requested"] = True
 
     def release(self, job_id):
+        """Release a completed job and its temporary storage."""
         with self.lock:
             if job_id in self.jobs and self.jobs[job_id]["done"]:
                 self.jobs.pop(job_id)

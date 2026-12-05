@@ -20,5 +20,6 @@ _ANCHOR_SHAPES = {
 
 
 def matches_layout(tensors):
+    """Check the complete SenseNova tensor signature required by the native recipe."""
     return (all(tensors.get(name, {}).get("shape") == shape for name, shape in _ANCHOR_SHAPES.items())
             and sum(bool(PROJECTIONS.fullmatch(name)) for name in tensors) == _BLOCK_COUNT * 14)

@@ -8,6 +8,7 @@ import re
 
 
 def _renames(name, pairs):
+    """Apply canonical tensor names from an architecture mapping."""
     for old, new in pairs:
         name = name.replace(old, new)
     return name
@@ -27,6 +28,7 @@ def _fuse(mapping, tensors, names, target):
 
 
 def hunyuan(tensors, config):
+    """Map the HunyuanVideo tensor layout to native keys."""
     mapping = {}
     roots = [("x_embedder.", "img_in."), ("proj_out.", "final_layer.linear."),
              ("norm_out.linear.", "final_layer.adaLN_modulation.1."),
@@ -95,6 +97,7 @@ def hunyuan(tensors, config):
 
 
 def mochi(tensors, config):
+    """Map a Mochi component to its canonical layout."""
     from .layouts import _blocks
     mapping = {}
     roots = [("patch_embed.", "x_embedder."), ("time_embed.timestep_embedder.linear_1.", "t_embedder.mlp.0."),
@@ -124,6 +127,7 @@ def mochi(tensors, config):
 
 
 def lumina(tensors, config):
+    """Map a Lumina component to native keys."""
     from .layouts import _blocks
     mapping = {}
     pairs = [("time_caption_embed.caption_embedder.", "cap_embedder."),
@@ -147,6 +151,7 @@ def lumina(tensors, config):
 
 
 def ltx2(tensors, config):
+    """Map the LTX transformer tensors to their canonical layout."""
     pairs = [("audio_proj_in.", "audio_patchify_proj."), ("proj_in.", "patchify_proj."),
              ("audio_time_embed.", "audio_adaln_single."), ("time_embed.", "adaln_single."),
              ("audio_prompt_time_embed.", "audio_prompt_adaln_single."),
@@ -166,6 +171,7 @@ def ltx2(tensors, config):
 
 
 def ltx_connectors(tensors, config):
+    """Map standalone LTX connector tensors to their native keys."""
     pairs = [("video_connector.", "video_embeddings_connector."), ("audio_connector.", "audio_embeddings_connector."),
              (".transformer_blocks.", ".transformer_1d_blocks."), (".norm_q.", ".q_norm."), (".norm_k.", ".k_norm."),
              ("video_text_proj_in.", "text_embedding_projection.video_aggregate_embed."),
@@ -175,6 +181,7 @@ def ltx_connectors(tensors, config):
 
 
 def wan_animate(tensors, config):
+    """Map Wan Animate tensors to the expected host layout."""
     from .layouts import _wan_map, _blocks
     mapping = _wan_map(tensors)
     for name in tensors:
@@ -229,6 +236,7 @@ def finish_wan_animate(output, tensors, config):
 
 
 def krea2(tensors, config):
+    """Map the Krea 2 component to canonical tensor names."""
     pairs = [('img_in.','first.'),('time_embed.linear_1.','tmlp.0.'),('time_embed.linear_2.','tmlp.2.'),
              ('time_mod_proj.','tproj.1.'),('txt_in.linear_1.','txtmlp.1.'),('txt_in.linear_2.','txtmlp.3.'),
              ('txt_in.norm.weight','txtmlp.0.scale'),('text_fusion.','txtfusion.'),('final_layer.linear.','last.linear.'),
@@ -243,6 +251,7 @@ def krea2(tensors, config):
 
 
 def ideogram(tensors, config):
+    """Map an Ideogram component to its canonical layout."""
     from .layouts import _blocks
     mapping={n:(n.replace('.attention.to_out.0.','.attention.o.'),None,False)
              for n in tensors if '.attention.to_' not in n or '.attention.to_out.0.' in n}
@@ -252,6 +261,7 @@ def ideogram(tensors, config):
 
 
 def fibo2(tensors):
+    """Map Fibo 2 tensors to the host layout."""
     mapping = {}
     for name in tensors:
         match = re.fullmatch(r"(.+\.(?:attention|cross_attention|self_attention))\.to_([qkv])\.weight", name)
@@ -275,6 +285,7 @@ def fibo2(tensors):
 
 
 def yue2(tensors, config):
+    """Map YuE2 tensors to canonical component keys."""
     from .layouts import _blocks, _mapped, recipe, source_part
     mapping={}
     diffusion='model.diffusion_model.'
@@ -305,6 +316,7 @@ def yue2(tensors, config):
 
 
 def minimax_raw(tensors, config):
+    """Validate and prepare a native MiniMax component."""
     from .layouts import recipe, source_part
     output=dict(tensors)
     heads,dim=config.get('num_attention_heads'),config.get('attention_head_dim')
@@ -319,6 +331,7 @@ def minimax_raw(tensors, config):
 
 
 def minimax(tensors, config):
+    """Map MiniMax source tensors to the native layout."""
     from .layouts import _blocks
     pairs=[('audio_proj_in.','audio_patch_proj.'),('audio_proj_out.','final_layer.audio_out.'),
            ('proj_in.','video_patch_proj.'),('proj_out.','final_layer.video_out.'),
@@ -371,6 +384,7 @@ def minimax_pruned(tensors, config):
 
 
 def finish_minimax(output, tensors, config):
+    """Finalize MiniMax layout checks and derived tensors."""
     import torch
     count=config.get('rope_freq_dim',16)
     theta=config.get('rope_theta',10000.0)

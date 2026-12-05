@@ -21,6 +21,7 @@ LAYOUT_GAPS = {"SanaTransformer2DModel": "the inspected Forge Neo and ComfyUI co
 
 
 def validate_config(config):
+    """Validate component configuration metadata."""
     cls = config.get("_class_name", "")
     if cls in LAYOUT_GAPS:
         raise ValueError(f"Known component {cls} has no audited mapping: {LAYOUT_GAPS[cls]}. Use a canonical target checkpoint; this Diffusers variant cannot yet be exported as compatible.")
@@ -42,6 +43,7 @@ def recipe(parts):
 
 
 def source_part(name, tensors, start=0, stop=None):
+    """Describe a source row interval for a canonical tensor."""
     if name not in tensors:
         raise ValueError(f"Incomplete layout mapping: required tensor {name}")
     spec = tensors[name]
@@ -54,15 +56,19 @@ class CanonicalReader:
     """Materialize at most one logical tensor (or requested row tile)."""
 
     def __init__(self, entry):
+        """Bind a reader to one canonical tensor specification."""
         self.entry = entry
 
     def __enter__(self):
+        """Enter the canonical tensor reader context."""
         return self
 
     def __exit__(self, *args):
+        """Exit the canonical tensor reader context."""
         pass
 
     def get_tensor(self, name, start=None, stop=None):
+        """Materialize a canonical tensor or a contiguous slice of its rows."""
         import torch
         e = self.entry
         if "constant" in e:
@@ -101,12 +107,14 @@ class CanonicalReader:
 
 
 def input_files(entry):
+    """List the source files needed by a canonical tensor."""
     if "constant" in entry:
         return set()
     return {part["spec"]["file"] for part in entry["parts"]} if "parts" in entry else {entry["file"]}
 
 
 def _blocks(tensors, prefix):
+    """Read and validate contiguous architecture block indices."""
     indices = sorted({int(m[1]) for k in tensors if (m := re.match(re.escape(prefix) + r"\.(\d+)\.", k))})
     if indices and indices != list(range(indices[-1] + 1)):
         raise ValueError(f"Non-contiguous architecture blocks: {prefix}")
@@ -114,6 +122,7 @@ def _blocks(tensors, prefix):
 
 
 def _check_config(tensors, config, stacks, width_key=None):
+    """Check component configuration against tensor widths and depths."""
     for stack, field in stacks:
         if field in config:
             count = config[field]
@@ -126,6 +135,7 @@ def _check_config(tensors, config, stacks, width_key=None):
 
 
 def _contract_map(family, tensors):
+    """Load the mapping for a family and expand its block templates."""
     raw = json.loads(Path(__file__).with_name("layout_maps.json").read_text())["maps"][family + "_to_diffusers"]
     blocks = {"flux": ("transformer_blocks", "single_transformer_blocks"),
               "z_image": ("layers", "noise_refiner", "context_refiner"),
@@ -159,6 +169,7 @@ def _contract_map(family, tensors):
 
 
 def _mapped(tensors, mapping):
+    """Build canonical tensor specifications from a name and slice mapping."""
     destinations = {}
     consumed = set()
     for name, (target, offset, swap) in mapping.items():
@@ -200,6 +211,7 @@ def _mapped(tensors, mapping):
 
 
 def _unet_map(tensors, config):
+    """Map a Diffusers UNet component to canonical checkpoint keys."""
     data = json.loads(Path(__file__).with_name("layout_maps.json").read_text())["unet"]
     basic = {src: dst for dst, src in data["UNET_MAP_BASIC"]}
     resnet = {src: dst for dst, src in data["UNET_MAP_RESNET"].items()}
@@ -255,6 +267,7 @@ def _unet_map(tensors, config):
 
 
 def _wan_map(tensors):
+    """Map a Wan Diffusers component to the native layout."""
     mapping = {}
     roots = {"condition_embedder.time_embedder.linear_1": "time_embedding.0",
              "condition_embedder.time_embedder.linear_2": "time_embedding.2",
@@ -292,6 +305,7 @@ def _wan_map(tensors):
 
 
 def canonicalize(tensors, config):
+    """Resolve the native tensor layout and its conversion metadata."""
     original_tensors = tensors
     for prefix in ("model.diffusion_model.", "diffusion_model.", "net."):
         if tensors and all(n.startswith(prefix) for n in tensors):
@@ -484,6 +498,7 @@ def canonicalize(tensors, config):
 
 
 def inspect_canonical(source, *, detect=False):
+    """Inspect a checkpoint using the canonical layout adapters."""
     tensors, metadata = inspect(source, with_metadata=True)
     config = component_config(source)
     tensors, layout = canonicalize(tensors, config)

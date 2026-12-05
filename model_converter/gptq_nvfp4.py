@@ -16,6 +16,7 @@ ROW_TILE_ELEMENTS = 4 * 1024 * 1024
 
 
 def decode(state, name, shape, device, dtype):
+    """Decode an NVFP4 candidate using its stored scales."""
     with ck.use_backend("eager"):
         weight = ck.dequantize_nvfp4(
             state[name].to(device),
@@ -28,6 +29,7 @@ def decode(state, name, shape, device, dtype):
 
 @torch.inference_mode()
 def quantize_gptq(weight, balanced, name, calibration, evaluation):
+    """Run activation-guided NVFP4 rounding for an in-memory weight."""
     return quantize_gptq_rows(lambda start, stop: weight[start:stop], weight.shape, balanced,
                               name, calibration, weight.device, evaluation=evaluation)
 

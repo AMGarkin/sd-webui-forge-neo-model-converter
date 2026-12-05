@@ -6,10 +6,10 @@ Use local models or download a selected component from Hugging Face. Source mode
 and existing outputs are never overwritten.
 
 Available formats: **FP8 E4M3FN, FP8 E5M2, INT8, INT8 ConvRot, INT4 ConvRot,
-W4A8, W6A8, NVFP4 and MXFP8**. Three optimization modes let you choose how much
-time to spend on conversion. Original-precision export can also assemble shards
-without quantization or dtype casting. **BF16 / FP16** export converts floating
-tensors to the chosen dtype, including FP32 sources from Hugging Face.
+W3A8, W4A8, W5A8, W6A8, NVFP4 and MXFP8**. Three optimization modes let you
+choose how much time to spend on conversion. Original-precision export can also
+assemble shards without quantization or dtype casting. **BF16 / FP16** export
+converts floating tensors to the chosen dtype, including FP32 sources from Hugging Face.
 
 Quantized outputs use the `comfy_quant` storage format understood by Forge Neo and ComfyUI.
 Compatibility depends on the model, component loader and installed libraries;

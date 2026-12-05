@@ -12,11 +12,13 @@ TOOLS_SOURCE = "https://github.com/Comfy-Org/comfy-model-tools/blob/" + TOOLS_CO
 
 @lru_cache(maxsize=1)
 def ctq_data():
+    """Load the bundled CTQ protection data and compute its digest."""
     raw = Path(__file__).with_name("ctq_filters.json").read_bytes()
     return json.loads(raw), hashlib.sha256(raw).hexdigest()
 
 
 def ctq_filter(name):
+    """Resolve the requested CTQ filter, including legacy aliases."""
     filters = ctq_data()[0]["filters"]
     if name not in filters:
         raise ValueError(f"Unknown CTQ model filter: {name}")
@@ -25,6 +27,7 @@ def ctq_filter(name):
 
 
 def ctq_choices():
+    """List the bundled CTQ filter choices."""
     return [("CTQ: " + name.replace("_", " "), "ctq:" + name)
             for name in sorted(ctq_data()[0]["filters"])]
 
@@ -59,6 +62,7 @@ def tools_protection(name):
 def general_protection(name, optional=True, protect_lookup=True):
     # Keep actual lookup tables distinct from *_embeddings_connector and
     # embedding_projection, which may be ordinary linear projections.
+    """Return the first applicable lookup-table or general precision protection."""
     tables = {"embed", "embedding", "embeddings", "embed_tokens", "embed_tokens_per_layer",
               "embed_positions", "word_embeddings", "token_embedding", "tok_embeddings",
               "position_embedding", "position_embeddings", "wte", "wpe", "shared", "modality_in"}

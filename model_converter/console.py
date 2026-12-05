@@ -4,6 +4,7 @@
 def log_console(level, message):
     # Collapse multi-line exceptions/compiler diagnostics and control characters.
     # Full diagnostics stay in the UI, not in routine Forge console output.
+    """Write a short single-line converter status message."""
     lines = str(message).splitlines()
     text = next((line.strip() for line in lines if line.strip()), "Unknown error")
     text = "".join(char if char.isprintable() else " " for char in text)
@@ -35,6 +36,7 @@ def protection_summary(settings):
 
 
 def convrot_summary(selection):
+    """Summarize the requested ConvRot settings."""
     counts = selection.get("counts", {})
     if not counts:
         return ""
@@ -44,6 +46,7 @@ def convrot_summary(selection):
 
 
 def optimization_summary(selection):
+    """Summarize the active conversion optimization settings."""
     if not selection or not selection.get("applied", True):
         return ""
     mode = selection.get("mode", "standard")

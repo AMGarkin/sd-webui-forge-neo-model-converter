@@ -54,6 +54,7 @@ def capture_activations(source, output, modules, batches, forward, *, rows=2048,
         with ExitStack() as hooks:
             for name, module in modules.items():
                 def record(_, args, kwargs, key=name):
+                    """Collect inputs supplied to this selected linear projection."""
                     inputs = args[0] if args else kwargs.get("input", kwargs.get("x"))
                     width = tensors[key]["shape"][1]
                     if not torch.is_tensor(inputs) or inputs.ndim < 1 or inputs.shape[-1] != width:

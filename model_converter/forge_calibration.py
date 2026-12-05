@@ -10,6 +10,7 @@ from .profile_detection import detect_text_profile
 
 
 def _key(name):
+    """Normalize a projection key for matching across encoder wrappers."""
     name = name.removeprefix("transformer.")
     for prefix, replacement in (("model.language_model.", "model."), ("language_model.model.", "model."),
                                 ("language_model.", "model."), ("model.visual.", "visual.")):
@@ -19,6 +20,7 @@ def _key(name):
 
 
 def matching_projections(encoders, tensors):
+    """Match canonical weight names to loaded Forge linear modules."""
     import torch
 
     candidates = []
@@ -43,6 +45,7 @@ def matching_projections(encoders, tensors):
 
 
 def selected_encoder_files():
+    """Collect the source files for the selected Forge encoder."""
     from modules.sd_models import model_data
 
     sources = set()
@@ -60,6 +63,7 @@ def selected_encoder_files():
 
 
 def capture_loaded_encoder(source, output, prompts, *, provenance=None):
+    """Capture calibration inputs from the selected loaded Forge encoder."""
     from modules.call_queue import queue_lock
     from modules.prompt_parser import SdConditioning
     from modules.sd_models import forge_model_reload, model_data

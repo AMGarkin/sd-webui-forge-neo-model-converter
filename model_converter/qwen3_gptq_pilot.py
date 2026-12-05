@@ -37,6 +37,7 @@ TEMPLATE = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
 
 
 def _load_prompts(path, tokenizer):
+    """Load calibration and held-out prompt lists for the experiment."""
     path = Path(path)
     if path.stat().st_size > 512 * 1024:
         raise ValueError("Prompt JSON exceeds 512 KiB")
@@ -67,6 +68,7 @@ def _load_prompts(path, tokenizer):
 
 
 def _targets(values, depth):
+    """Select the Qwen3 projections covered by the pilot."""
     result = {}
     for value in values:
         layer, _, projection = value.partition(":")
@@ -79,11 +81,13 @@ def _targets(values, depth):
 
 
 def _read(tensors, name):
+    """Read one tensor from the source checkpoint."""
     with CanonicalReader(tensors[name]) as reader:
         return reader.get_tensor(name)
 
 
 def _blocks(config, tensors):
+    """Build Qwen3 decoder blocks and verify the source weight shapes."""
     config._attn_implementation = "sdpa"
     with torch.device("meta"):
         blocks = [Qwen3DecoderLayer(config, index).eval() for index in range(config.num_hidden_layers)]
@@ -104,6 +108,7 @@ def _blocks(config, tensors):
 
 
 def _forward(block, inputs, rotary, device):
+    """Run Qwen3 conditioning for a prompt batch."""
     outputs = []
     for hidden in inputs:
         hidden = hidden.to(device).unsqueeze(0)
@@ -116,6 +121,7 @@ def _forward(block, inputs, rotary, device):
 
 
 def _scores(reference, candidate):
+    """Compare conditioning tensors with the original-precision reference."""
     squared_error = reference_energy = 0.
     per_prompt = []
     count = 0
@@ -131,10 +137,12 @@ def _scores(reference, candidate):
 
 
 def _capture_inputs(block, targets, calibrating, reference, rotary, device):
+    """Capture linear inputs from the selected Qwen3 layers."""
     inputs = {SHARED_INPUT.get(target, target): [] for target in targets}
     with ExitStack() as hooks:
         for projection, samples in inputs.items():
             def capture(_, args, collected=samples):
+                """Collect inputs supplied to the current Qwen3 projection."""
                 collected.append(args[0][0].cpu())
 
             handle = block.get_submodule(projection).register_forward_pre_hook(capture)
@@ -154,6 +162,7 @@ def _capture_inputs(block, targets, calibrating, reference, rotary, device):
 
 
 def _quantize_projection(weight, name, samples, device, thorough_steps, progress):
+    """Quantize and evaluate one projection with the selected experiment mode."""
     states, baseline_reports, timings = {}, {}, {}
     for mode in ("balanced", "thorough"):
         progress(f"{mode.capitalize()} NVFP4: {name}")
@@ -178,6 +187,7 @@ def _quantize_projection(weight, name, samples, device, thorough_steps, progress
 @torch.inference_mode()
 def run_pilot(tensors, config, calibration, evaluation, targets, device, thorough_steps, progress, *,
               write_projection=None):
+    """Run the Qwen3 calibration comparison and collect its measurements."""
     validate_settings("thorough", "adamw", False, thorough_steps, 0)
     targets = {index: (names,) if isinstance(names, str) else names for index, names in targets.items()}
     blocks = _blocks(config, tensors)
@@ -261,6 +271,7 @@ def run_pilot(tensors, config, calibration, evaluation, targets, device, thoroug
 
 
 def _export_plan(tensors, metadata, selected):
+    """Build the checkpoint validation plan for quantized pilot layers."""
     return {
         "request": {"format": "nvfp4"}, "source_metadata": metadata,
         "layers": [{"name": name, **entry, "action": "quantize" if name in selected else "preserve"}
@@ -269,6 +280,7 @@ def _export_plan(tensors, metadata, selected):
 
 
 def _export(output, tensors, metadata, selected):
+    """Write and validate the pilot checkpoint."""
     plan = _export_plan(tensors, metadata, selected)
     writer = StreamWriter(output, metadata=metadata)
     try:
@@ -285,6 +297,7 @@ def _export(output, tensors, metadata, selected):
 
 
 def main():
+    """Parse and run the standalone Qwen3 experiment command."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", help="BF16 Z-Image Qwen3 4B safetensors file or shard index")
     parser.add_argument("--tokenizer", type=Path, required=True, help="Local Z-Image tokenizer directory")
@@ -330,12 +343,14 @@ def main():
                 raise FileExistsError(output)
 
         def progress(message):
+            """Report progress for the current comparison stage."""
             print(message, file=sys.stderr, flush=True)
 
         writers = {mode: stack.enter_context(closing(StreamWriter(output, metadata=metadata)))
                    for mode, output in outputs.items()}
 
         def write_projection(mode, state):
+            """Write a quantized projection to the current experiment output."""
             if mode in writers:
                 for name, value in state.items():
                     writers[mode].add(name, value)

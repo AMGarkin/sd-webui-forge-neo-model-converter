@@ -6,7 +6,7 @@ import re
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
-DEFAULT_DATASET = "https://huggingface.co/datasets/UnfilteredAI/Prompts-for-txt-image"
+DEFAULT_DATASET = "https://huggingface.co/datasets/Lakonik/t2i-prompts-3m"
 DATASET_VIEWER = "https://datasets-server.huggingface.co"
 EXAMPLE_SOURCES = [("Built-in image prompts", "builtin"), ("Hugging Face dataset", "hf"),
                    ("My prompts", "custom")]
@@ -17,6 +17,7 @@ MAX_EXCERPT_CHARS = 512
 
 
 def _dataset_locator(value):
+    """Parse a Hugging Face dataset identifier and optional viewer selections."""
     value = (value or "").strip()
     config = split = column = None
     if "://" in value:
@@ -32,11 +33,12 @@ def _dataset_locator(value):
         split = query.get("split", [unquote(split) if split else None])[0]
         column = query.get("column", [None])[0]
     if not re.fullmatch(r"[\w.-]{1,96}(?:/[\w.-]{1,96})?", value, flags=re.ASCII):
-        raise ValueError("Enter a Hugging Face dataset ID such as NeelNanda/pile-10k.")
+        raise ValueError("Enter a Hugging Face dataset ID such as Lakonik/t2i-prompts-3m.")
     return value, config, split, column
 
 
 def _viewer(endpoint, parameters):
+    """Fetch and decode a bounded response from the dataset viewer."""
     import requests
 
     try:
@@ -59,6 +61,7 @@ def _viewer(endpoint, parameters):
 
 
 def dataset_examples(locator):
+    """Sample text excerpts and record their source rows."""
     dataset, config, split, column = _dataset_locator(locator)
     items = _viewer("splits", {"dataset": dataset}).get("splits", [])
     splits = {(item["config"], item["split"]) for item in items
@@ -97,6 +100,7 @@ def dataset_examples(locator):
 
 
 def calibration_examples(mode, dataset="", prompts=""):
+    """Resolve prompts and provenance for the selected calibration source."""
     if mode == "builtin":
         examples = json.loads(Path(__file__).with_name("gptq_image_prompts.json").read_text(encoding="utf-8"))
         return examples, {"kind": "builtin_image_prompts"}

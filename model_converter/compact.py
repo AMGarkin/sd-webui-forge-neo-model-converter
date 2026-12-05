@@ -13,6 +13,7 @@ DESCRIPTION = ("LokkenJP ErosMax v1 Compact precision map for 50 main blocks and
 
 
 def format_map():
+    """Build the pinned MiniMax mixed-precision layer map."""
     w4_qkv = {3, 4, 5, 6, 7, 8, 10, 11, 12, 16, 17, 18, 20, 21, 22, 23, 25, 31, 33, 34}
     int8_out = {0, 1, 2, 33, 40, 47, 48, 49}
     result = {}
@@ -60,6 +61,7 @@ def validate_layout(tensors):
 
 
 def details():
+    """Report the source and expected selections for MiniMax Compact."""
     return {"profile": PROFILE, "source": SOURCE_URL, "commit": SOURCE_COMMIT,
             "scope": "exact 208-matrix precision assignment; independently implemented from published facts",
             "expected_counts": {"asym_w4a8_int8": 64, "w6a8_int8": 122, "int8_convrot": 22},

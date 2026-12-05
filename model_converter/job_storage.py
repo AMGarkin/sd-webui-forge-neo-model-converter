@@ -8,6 +8,7 @@ import shutil
 
 class JobLock:
     def __init__(self, path):
+        """Create the lock file used to track a worker job."""
         if path.is_symlink():
             raise ValueError("Unsafe job lock path")
         self.stream = path.open("a+b")
@@ -29,6 +30,7 @@ class JobLock:
             raise
 
     def close(self):
+        """Release the worker job lock."""
         self.stream.close()
 
 

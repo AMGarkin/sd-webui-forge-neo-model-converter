@@ -15,7 +15,8 @@ from .console import convrot_summary, optimization_summary
 
 FORMAT_CHOICES = [("FP8 e4m3fn", "float8_e4m3fn"), ("FP8 e5m2", "float8_e5m2"),
                   ("INT8", "int8_tensorwise"), ("INT8 ConvRot", "int8_convrot"),
-                  ("W4A8 ConvRot", "asym_w4a8_int8"), ("W6A8 ConvRot", "w6a8_int8"),
+                  ("W3A8 ConvRot", "w3a8_int8"), ("W4A8 ConvRot", "asym_w4a8_int8"),
+                  ("W5A8 ConvRot", "w5a8_int8"), ("W6A8 ConvRot", "w6a8_int8"),
                   ("INT4 ConvRot (W4A4)", "convrot_w4a4"), ("MXFP8", "mxfp8"), ("NVFP4", "nvfp4"),
                   ("BF16 (dtype conversion)", "bf16"), ("FP16 (dtype conversion)", "fp16"),
                   ("Original precision (no quantization)", "original")]
@@ -27,6 +28,7 @@ def choice_value(choices, value):
 
 
 def discover_models(roots):
+    """Discover selectable models below the configured host roots."""
     choices = {}
     excluded = {"lora", "loras", "lycoris", "vae", "vae_approx"}
     for root in roots:
@@ -47,6 +49,7 @@ def discover_models(roots):
 
 
 def model_folders(models):
+    """List the folders represented by the available source files."""
     folders = {}
     for label, path in models:
         parent = str(Path(path).resolve().parent)
@@ -61,6 +64,7 @@ def model_folders(models):
 
 
 def files_in_folder(models, folder):
+    """Filter the source choices to the selected folder."""
     if not folder:
         return []
     folder = Path(resolve_source(folder, choices=model_folders(models)))
@@ -69,6 +73,7 @@ def files_in_folder(models, folder):
 
 
 def selected_model_source(value, folder, models, host_root):
+    """Resolve the selected or manually entered model path."""
     value = clean_path(value)
     folder = clean_path(folder)
     if folder:
@@ -80,6 +85,7 @@ def selected_model_source(value, folder, models, host_root):
 
 
 def output_path(source, format, override="", save_report=False, base_dir=None):
+    """Derive the output checkpoint path for a local model."""
     source = resolve_source(source, base_dir)
     if Path(source).is_dir():
         from .sources import resolve_local
@@ -88,6 +94,7 @@ def output_path(source, format, override="", save_report=False, base_dir=None):
 
 
 def _output_path(source, format, override, save_report, base_dir, replace_precision=True):
+    """Resolve the destination and choose an unused output filename."""
     value = clean_path(override)
     if value:
         directory = Path(value)
@@ -127,6 +134,7 @@ def hf_output_path(origin, format, models_root, override="", save_report=False, 
 
 
 def progress_html(snapshot=None, show_status=True):
+    """Render conversion progress for the Forge tab."""
     snapshot = snapshot or {}
     fraction = min(1, max(0, snapshot.get("progress", 0)))
     percent = int(fraction * 100)
@@ -157,6 +165,7 @@ def progress_html(snapshot=None, show_status=True):
 
 
 def optimization_progress_html(snapshot):
+    """Render detailed optimization progress for the active layer."""
     current = snapshot.get("optimization_progress")
     if not current:
         return ""
@@ -190,6 +199,7 @@ def optimization_progress_html(snapshot):
 
 
 def status_text(snapshot=None):
+    """Format the current worker status for the Forge tab."""
     if not snapshot:
         return "Ready"
     if snapshot.get("done"):
@@ -201,6 +211,7 @@ def status_text(snapshot=None):
 
 
 def report_summary(report):
+    """Select the report fields used in the Forge job details."""
     if not report:
         return None
     plan = report.get("plan", report)
@@ -217,6 +228,7 @@ def report_summary(report):
 
 
 def summary(snapshot):
+    """Format the concise result summary for the current job."""
     if not snapshot.get("done"):
         return ""
     report = snapshot.get("report") or {}

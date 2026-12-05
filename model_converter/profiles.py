@@ -31,6 +31,7 @@ PROFILES = tuple(profile for profile in PROFILE_INFO if profile != compact.PROFI
 
 
 def profile_description(profile):
+    """Describe the requested conversion policy."""
     if profile.startswith("ctq:"):
         name = profile.removeprefix("ctq:")
         return (f"CTQ {name}: {ctq_filter(name)['help']}. Combined with matching Star family protections "
@@ -46,6 +47,7 @@ def profile_description(profile):
 
 
 def detect_native_profile(tensors):
+    """Identify a native model profile from validated tensor signatures."""
     matches = []
     for profile in PROFILES:
         try:
@@ -59,6 +61,7 @@ def detect_native_profile(tensors):
 
 
 def resolve_detected_profile(profile, format, repo=""):
+    """Apply format and source-specific refinements to a detected profile."""
     if profile == "star:Fibo-2.0-edit-turbo" and isinstance(repo, str) and repo.casefold() in (
             "briaai/rmbg-3.0", "briaai/rmbg-3.0-comfy"):
         return "star:RMBG-3.0"
@@ -69,6 +72,7 @@ def resolve_detected_profile(profile, format, repo=""):
 
 
 def detect_profile(tensors, format=None, *, config=None, repo=""):
+    """Select a conversion policy from the available model evidence."""
     profile = (engine_profiles.MING if engine_profiles.matches(engine_profiles.MING, tensors)
                else detect_native_profile(tensors))
     if profile is None:
@@ -79,6 +83,7 @@ def detect_profile(tensors, format=None, *, config=None, repo=""):
 
 
 def qwen3vl_identity(tensors):
+    """Identify the Qwen3-VL variant and its language and vision anchors."""
     for language, visual in (("model.language_model.", "model.visual."), ("language_model.", "visual."),
                              ("model.", "visual.")):
         anchors = (language + "layers.0.self_attn.q_norm.weight", language + "layers.0.self_attn.k_norm.weight",
@@ -152,6 +157,7 @@ def universal_selection(name, spec, format, minimum_dimension=64, protect_genera
 
 
 def select_profile(tensors, profile):
+    """Validate a native profile and return its projection selection."""
     if profile == compact.PROFILE:
         compact.validate_layout(tensors)
         return "", re.compile(r"(?:token_refiner\.)?blocks\.\d+\.(?:attn\.(?:qkv_proj|out_proj)|mlp\.fc[12])\.weight$")

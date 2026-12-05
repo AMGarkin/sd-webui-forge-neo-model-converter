@@ -21,12 +21,14 @@ ATTENTION = re.compile(r"(?:^|\.)(?:attention|attn|self_attn|cross_attn|img_attn
 def is_attention(name):
     # Flux single-stream projections fuse attention and MLP, so protect/mix the
     # whole tensor. Slicing it would violate the canonical loader contract.
+    """Identify an attention projection from its canonical key."""
     return bool(ATTENTION.search(name) or re.search(r"(?:^|\.)proj\.(?:qkv|o)\.weight$", name)
                 or re.search(r"(?:^|\.)single_blocks\.\d+\.linear[12]\.weight$", name))
 
 
 class PrecisionPolicy:
     def __init__(self, request, tensors):
+        """Parse user precision rules and initialize layer assignment counters."""
         self.protect_layers = request.protect_layers
         if request.precision_policy not in dict((value, label) for label, value in PRECISION_CHOICES):
             raise ValueError("Unsupported precision policy")
@@ -78,6 +80,7 @@ class PrecisionPolicy:
                 self.protected_blocks[stack] = sorted(protected)
 
     def select(self, name, format):
+        """Resolve the applicable precision rule for one eligible layer."""
         self.current_rule = None
         for pattern in self.patterns:
             if self.protect_layers and fnmatchcase(name, pattern):
@@ -108,16 +111,19 @@ class PrecisionPolicy:
                 break
 
     def block_assignment(self):
+        """Record a precision assignment blocked by storage or protection rules."""
         if self.current_rule is not None:
             self.current_rule["applied"] -= 1
             self.current_rule["blocked"] += 1
 
     def details(self):
+        """Report precision rules and the resulting assignment counts."""
         return {"preset": self.preset, "protected_blocks": self.protected_blocks,
                 "preserve_patterns": self.preserve_matches, "layer_rules": self.rules,
                 "precedence": "storage/loader and CTQ/Star/native protection > general eligibility > preserve patterns > boundary blocks > first matching rule > attention preset > reference format rule > selected format"}
 
     def notes(self):
+        """Summarize precision rules requiring attention in the plan."""
         notes = [f"Preserve pattern matched no tensors: {pattern}" for pattern, count in self.preserve_matches.items() if not count]
         for rule in self.rules:
             if not rule["matched"]:

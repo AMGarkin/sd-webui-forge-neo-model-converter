@@ -25,10 +25,12 @@ COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _hash(value):
+    """Hash a source identity or cache record."""
     return hashlib.sha256(value.encode()).hexdigest()[:24]
 
 
 def _json(path, data):
+    """Write a JSON cache record atomically."""
     pending = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     try:
         with pending.open("x", encoding="utf-8") as stream:
@@ -41,6 +43,7 @@ def _json(path, data):
 
 
 def _read(path):
+    """Read a cached JSON record when it is available."""
     if path.stat().st_size > 100 * 1024**2:
         raise ValueError("Source metadata exceeds the 100 MiB limit")
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
@@ -54,6 +57,7 @@ class SourceLease:
     """
 
     def __init__(self, entry, owner):
+        """Open the lease guarding a Hugging Face source cache."""
         self.marker, self.owner = entry / ".lease", owner
         lock = entry / ".source-lock"
         if lock.is_symlink() or self.marker.is_symlink():
@@ -83,9 +87,11 @@ class SourceLease:
             raise
 
     def owns(self):
+        """Check whether the lease marker still identifies this owner."""
         return self.marker.exists() and _read(self.marker).get("owner") == self.owner
 
     def close(self):
+        """Release the cache lease."""
         try:
             if self.owns():
                 self.marker.unlink()
@@ -94,6 +100,7 @@ class SourceLease:
 
 
 def _validate_repo(repo):
+    """Validate a Hugging Face repository identifier."""
     from huggingface_hub.utils import validate_repo_id
     validate_repo_id(repo)
     if repo.count("/") != 1:
@@ -101,6 +108,7 @@ def _validate_repo(repo):
 
 
 def download_file(repo, name, commit, target, expected, emit_bytes, cancelled):
+    """Download a pinned repository file into the cache."""
     import requests
     try:
         return _download_file(repo, name, commit, target, expected, emit_bytes, cancelled)
@@ -237,6 +245,7 @@ def inventory(repo, revision, cache_root, api=None):
 
 
 def select_set(catalog, component, stem):
+    """Resolve the requested component set from repository metadata."""
     component = component or ""
     if component:
         safe_relative(component)
@@ -254,6 +263,7 @@ def select_set(catalog, component, stem):
 
 
 def _ancestor(path):
+    """Find the closest existing ancestor of a path."""
     path = Path(path).resolve()
     while not path.exists():
         path = path.parent
@@ -320,6 +330,7 @@ def local_lease(source):
 
 class Acquisition:
     def __init__(self, request, emit=lambda e: None, cancelled=lambda: None):
+        """Initialize acquisition of an immutable Hugging Face source."""
         self.request, self.emit, self.cancelled = request, emit, cancelled
         self.root = Path(request.hf_cache_dir).resolve()
         self.entry = None
@@ -329,16 +340,20 @@ class Acquisition:
         self.manifest = None
 
     def __enter__(self):
+        """Enter the acquisition context."""
         return self
 
     def __exit__(self, *args):
+        """Release acquired resources when acquisition exits."""
         if self.lock:
             self.lock.close()
 
     def _event(self, message):
+        """Emit a source acquisition status event."""
         self.emit({"event": "source", "message": message})
 
     def prepare(self, download=True):
+        """Resolve and download the files needed for the conversion."""
         from huggingface_hub import try_to_load_from_cache
         self.cancelled()
         self._event("Resolving Hugging Face component metadata")
@@ -375,17 +390,20 @@ class Acquisition:
         # Nonstandard indexed sets must not cause a blind component-wide download.
         # Fetch the small index only after its own preflight, then validate each name.
         def local(n):
+            """Resolve a repository path inside the owned local cache."""
             safe_relative(n)
             target = self.entry.joinpath(*n.split("/"))
             if not target.resolve().is_relative_to(self.entry) or any(p.is_symlink() for p in (target, *target.parents) if p != self.entry.parent):
                 raise ValueError("Cache path or symlink escapes ownership boundary")
             return target
         def valid(n):
+            """Check whether a retained source file is complete."""
             path = local(n)
             size = catalog["files"][n]["size"]
             record = records.get(n, {})
             return path.is_file() and path.stat().st_size == size and record.get("size") == size and record.get("mtime_ns") == path.stat().st_mtime_ns
         def sizes(selected):
+            """Determine the expected sizes of the selected repository files."""
             for n in selected:
                 if n not in catalog["files"] or type(catalog["files"][n].get("size")) is not int or catalog["files"][n]["size"] < 0:
                     raise ValueError(f"HF preflight cannot succeed: missing file size for {n}")
@@ -394,6 +412,7 @@ class Acquisition:
                     raise ValueError(f"HF metadata file exceeds its bounded size limit: {n}")
             return sum(catalog["files"][n]["size"] for n in selected), sum(catalog["files"][n]["size"] for n in selected if not valid(n))
         def check_space():
+            """Ensure the cache filesystem has space for the pending downloads."""
             total, missing = sizes(names)
             # Complete weights can use the exact canonical output plan, not a source-sized guess.
             reserve = any(n.endswith(".safetensors") and not valid(n) for n in names)
@@ -405,13 +424,17 @@ class Acquisition:
         outer = self
         class Progress:
             def __init__(self, total):
+                """Initialize progress accounting for a file download."""
                 self.n = 0
                 self.last_emit = 0
             def __enter__(self):
+                """Enter the file progress context."""
                 return self
             def __exit__(self, *args):
+                """Finish the progress context without releasing any resources."""
                 pass
             def update(self, n):
+                """Report the downloaded byte count."""
                 nonlocal source_progress
                 outer.cancelled()
                 self.n += n
@@ -422,6 +445,7 @@ class Acquisition:
                 outer.emit({"event": "progress", "phase": f"Downloading HF source · {(completed + self.n) / 1024**3:.2f} / {total / 1024**3:.2f} GiB",
                             "fraction": source_progress})
         def fetch(n):
+            """Fetch the files missing from the source cache."""
             nonlocal completed
             self.cancelled()
             if valid(n):
@@ -535,6 +559,7 @@ class Acquisition:
         return type(self.request)(**data)
 
     def cleanup_success(self):
+        """Remove eligible source files after successful publication."""
         if self.request.hf_keep:
             return "retained"
         if not self.entry or not self.manifest or not self.manifest.get("complete"):

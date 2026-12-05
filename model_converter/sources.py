@@ -73,6 +73,7 @@ def indexed_weight_files(group, weight_map):
 
 
 def local_sets(directory):
+    """Discover valid single-file and sharded local checkpoints."""
     directory = Path(directory).resolve(strict=True)
     names = [p.name for p in directory.iterdir() if p.is_file() and p.name.endswith(
         (".safetensors", ".safetensors.index.json"))]
@@ -91,6 +92,7 @@ def local_sets(directory):
 
 
 def group_source(directory, group):
+    """Group one selected file with the rest of its checkpoint shards."""
     if group["index"]:
         return Path(directory) / group["index"]
     if group["files"]:
@@ -100,6 +102,7 @@ def group_source(directory, group):
 
 
 def resolve_local(source):
+    """Resolve the local source and its concrete file set."""
     source = Path(source).resolve(strict=True)
     if source.is_dir():
         groups = local_sets(source)
