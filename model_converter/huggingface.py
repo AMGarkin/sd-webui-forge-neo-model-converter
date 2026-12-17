@@ -505,6 +505,9 @@ class Acquisition:
             from .layouts import validate_config
             config = _read(local(config_name))
             validate_config(config)
+            quant = config.get("quantization_config")
+            if isinstance(quant, dict) and quant.get("quant_method") == "gptq" and self.request.format != "original":
+                raise ValueError("Packed GPTQ input requires Original precision; GPTQ casting and requantization are unsupported")
             if config.get("_class_name") == "MiniMaxH3DiTModel" and config.get("audio_enabled") is False:
                 if "pdd_config.json" not in catalog["files"]:
                     raise ValueError("MiniMax H3 Image requires repository pdd_config.json before weights can be downloaded")
@@ -547,7 +550,7 @@ class Acquisition:
             for n in names:
                 fetch(n)
         handle = local(group["index"] or group["files"][0])
-        inspect(handle)  # Validate all keys, shards and index before marking reusable.
+        inspect(handle, allow_gptq=self.request.format == "original")
         if config_name in metadata and _read(local(config_name)).get("_class_name") == "LTX2VideoTransformer3DModel":
             from .sources import ltx_connector_source
             inspect(ltx_connector_source(handle))

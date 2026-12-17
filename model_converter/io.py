@@ -58,9 +58,9 @@ def read_header(path):
     return header, metadata
 
 
-def inspect(source, with_metadata=False):
+def inspect(source, with_metadata=False, *, allow_gptq=False):
     """Inspect and classify a local model source."""
-    from .sources import resolve_local, safe_relative, SHARD
+    from .sources import component_config, resolve_local, safe_relative, SHARD
     source, shard_files = resolve_local(source)
     if source.name.endswith(".safetensors.index.json"):
         index = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
@@ -86,6 +86,13 @@ def inspect(source, with_metadata=False):
         mapping = None
     else:
         raise ValueError("Only safetensors checkpoints and shard indexes are accepted")
+    gptq = any(name.endswith(".qweight") for header, _ in files.values() for name in header)
+    if gptq:
+        if not allow_gptq:
+            raise ValueError("Packed GPTQ input requires Original precision; GPTQ casting and requantization are unsupported")
+        quant = component_config(source).get("quantization_config")
+        if not isinstance(quant, dict) or quant.get("quant_method") != "gptq" or quant.get("bits") != 4:
+            raise ValueError("Packed GPTQ input requires a matching 4-bit GPTQ config.json")
     tensors = {}
     combined_metadata = {}
     for path, (header, metadata) in files.items():
@@ -113,7 +120,11 @@ def inspect(source, with_metadata=False):
         raise ValueError("Missing tensors referenced by shard index")
     if mapping is not None and "total_size" in index.get("metadata", {}):
         total = index["metadata"]["total_size"]
-        if type(total) is not int or total != sum(s["data_offsets"][1] - s["data_offsets"][0] for s in tensors.values()):
+        payload = sum(s["data_offsets"][1] - s["data_offsets"][0] for s in tensors.values())
+        valid_sizes = {payload}
+        if gptq:
+            valid_sizes.add(sum(path.stat().st_size for path in files))
+        if type(total) is not int or total not in valid_sizes:
             raise ValueError("Shard index total_size disagrees with tensor payload")
     if not tensors:
         raise ValueError("Empty checkpoint")

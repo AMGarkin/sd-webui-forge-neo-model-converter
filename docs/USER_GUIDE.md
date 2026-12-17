@@ -52,7 +52,8 @@ Inputs can be unquantized BF16/FP16/FP32 safetensors weights, complete numbered
 shard sets, explicit shard indexes, or component directories with one unambiguous
 set. Selecting any numbered shard resolves the full set. An index, when present,
 must agree with all files/tensors. Missing shards, duplicates, conflicting metadata
-and already quantized inputs fail. Multiple variants/components require a choice;
+and already quantized inputs other than the Original precision GPTQ case below
+fail. Multiple variants/components require a choice;
 they are not merged automatically. Pickle checkpoints, GGUF and LoRA merging are
 outside this converter. Do not replace source files during conversion.
 
@@ -112,7 +113,7 @@ processing its tiles.
 | MXFP8 | `mxfp8` | FP8 weights and E8M0 block scales |
 | BF16 (dtype conversion) | `bf16` | Floating tensors cast to BF16; no quantization metadata |
 | FP16 (dtype conversion) | `fp16` | Floating tensors cast to FP16; no quantization metadata |
-| Original precision (no quantization) | `original` | Original dtypes; no quantization metadata |
+| Original precision (no quantization) | `original` | Original dtypes; can merge packed GPTQ INT4 |
 
 W3A8 and W5A8 require Kitchen APIs tested with comfy-kitchen 0.2.42 and a loader
 that registers `w3a8_int8` and `w5a8_int8`. W3A8 uses Kitchen's default
@@ -137,6 +138,16 @@ of 32 and pads to 32. Their scale storage uses Kitchen's blocked layout.
 Original precision assembles shards and applies implemented layout adaptations
 without quantizing or casting. It requires Standard, is not dequantization, and
 cannot supply a missing target architecture.
+
+For a packed 4-bit GPTQ checkpoint, select its shard index or Hugging Face
+component and choose **Original precision (no quantization)**. The source must
+include its GPTQ `config.json`. The output retains the original tensor names,
+dtypes and values, and embeds the source configuration as
+`model_converter_hf_config` safetensors metadata. For Prompt Refiner, keep a
+copy of the original configuration beside the output as
+`<output-stem>.config.json`. Check the loader's GPTQ layout requirements.
+Prompt Refiner commit `8bdd9e3` expects symmetric INT4 with sequential groups
+of 128.
 
 **BF16 / FP16 (dtype conversion)** uses the same canonical adapters and shard
 assembly, then casts every floating tensor (including norms, biases, embeddings

@@ -113,7 +113,8 @@ def _plan_local(request, probe=True):
     request.device = "cpu" if unquantized else resolve_device(request.device)
     if request.format not in (*FORMATS, *UNQUANTIZED_FORMATS):
         raise ValueError("Unsupported format; no silent fallback is permitted")
-    tensors, source_metadata, source_layout = inspect_canonical(request.source, detect=request.profile == "auto")
+    tensors, source_metadata, source_layout = inspect_canonical(
+        request.source, detect=request.profile == "auto", allow_gptq=request.format == "original")
     output = Path(request.output).resolve()
     if output.suffix != ".safetensors" or not output.parent.is_dir():
         raise ValueError("Output requires an existing directory and .safetensors suffix")
@@ -121,7 +122,9 @@ def _plan_local(request, probe=True):
         raise FileExistsError("Output already exists or aliases a source")
     if request.save_report and Path(str(output) + ".report.json").exists():
         raise FileExistsError("Output report already exists")
-    if request.profile == "auto":
+    if source_layout["adapter"] == "gptq-identity":
+        request.profile = "universal"
+    elif request.profile == "auto":
         from .huggingface import provenance
         origin = request.source_provenance or provenance(request.source) or {}
         request.profile = resolve_detected_profile(source_layout["detected_profile"], request.format, origin.get("repo", ""))

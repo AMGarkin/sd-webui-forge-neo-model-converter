@@ -497,10 +497,19 @@ def canonicalize(tensors, config):
     return original_tensors, {"adapter": "universal-identity", "status": "EXPERIMENTAL / UNVERIFIED: unknown keys retained; no host compatibility established"}
 
 
-def inspect_canonical(source, *, detect=False):
+def inspect_canonical(source, *, detect=False, allow_gptq=False):
     """Inspect a checkpoint using the canonical layout adapters."""
-    tensors, metadata = inspect(source, with_metadata=True)
+    tensors, metadata = inspect(source, with_metadata=True, allow_gptq=allow_gptq)
     config = component_config(source)
+    if any(name.endswith(".qweight") for name in tensors):
+        layout = {"adapter": "gptq-identity", "status": "Packed GPTQ tensors retained",
+                  "detected_profile": "universal",
+                  "warnings": ["GPTQ requires a target loader that supports this checkpoint's layout and group size. Keep the original config.json for loaders that read it separately."]}
+        key = "model_converter_hf_config"
+        encoded = json.dumps(config, sort_keys=True)
+        if key in metadata and metadata[key] != encoded:
+            raise ValueError("Conflicting embedded Hugging Face configuration")
+        return tensors, {**metadata, key: encoded}, layout
     tensors, layout = canonicalize(tensors, config)
     if config.get("_class_name") == "LTX2VideoTransformer3DModel" and not any(n.startswith("video_embeddings_connector.") for n in tensors):
         from .sources import ltx_connector_source
