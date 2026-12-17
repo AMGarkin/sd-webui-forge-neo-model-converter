@@ -50,7 +50,10 @@ Other files remain accessible by full path. Inventory is not a compatibility che
 
 Inputs can be unquantized BF16/FP16/FP32 safetensors weights, complete numbered
 shard sets, explicit shard indexes, or component directories with one unambiguous
-set. Selecting any numbered shard resolves the full set. An index, when present,
+set. Selecting any numbered shard resolves the full set. A file with a custom
+name also resolves to its sibling index when that index lists the file. If
+several indexes list it, select the intended index directly. Local shard indexes
+are limited to 100 MiB and component and model configs to 16 MiB. An index, when present,
 must agree with all files/tensors. Missing shards, duplicates, conflicting metadata
 and already quantized inputs other than the Original precision GPTQ case below
 fail. Multiple variants/components require a choice;
@@ -73,8 +76,10 @@ UI. Authentication/invalid-revision errors do not silently select cached alterna
 **Keep downloaded source files after conversion** defaults on. Sources live under
 `<configured models root>/ModelConverterSources` and appear by repository/commit/
 component in Local disk. Complete retained sources work offline there. HF offline
-reuse of a retained catalog is reported. Partial downloads remain for retry;
-size checks and available LFS checksums detect incomplete/corrupted transfers.
+reuse of a retained catalog is reported. Partial downloads remain for retry.
+The converter checks file sizes and available LFS checksums.
+A failed SHA-256 check moves the rejected data to a separate `.corrupt` file.
+Retrying starts a fresh transfer. The error shows where to inspect the rejected file.
 
 With Keep off, successful conversion removes only files acquired by that job,
 after output publication. Pre-existing sources, local files, other jobs' inputs
@@ -617,11 +622,10 @@ volumes sum those requirements. Complete retained sources skip the source-sized
 guess; the actual layer plan checks output/staging afterward. Pre-download guesses
 can exceed what a particular quantized export needs.
 
-A separate worker processes buffers depending on the largest layer and tiles,
-not a whole output-model dictionary. Optimized modes/NVFP4 use bounded row
-processing; other Standard paths can process a full layer. FP32 intermediates,
-optimizer state, packed output and scales still need RAM/VRAM. Output size is not
-a peak-memory estimate.
+A separate worker reads and writes large preserved tensors and BF16/FP16 casts
+in batches of whole rows. A single wide row must still fit in memory.
+Quantization also needs space for packed layer output, scales, intermediate
+values and any optimizer state. Output size alone cannot predict peak memory.
 
 UI jobs use Forge's temporary directory where possible. Empty settings use system
 TEMP for requests/diagnostics and staging beside the output. Across filesystems,
@@ -648,6 +652,8 @@ of layer choices. The same checks run automatically during conversion.
 **Prepare full JSON report** makes the complete preview or conversion report
 available as a download. It includes per-layer formats, preservation reasons,
 resolved settings, metrics, retentions and validation details.
+Download it before starting another job. Forge retains up to eight completed
+jobs across sessions in memory. Saved reports on disk are unaffected.
 
 After updating the extension and restarting Forge, refresh any open Forge tabs.
 An older page can send a button click to a different action on the restarted server.

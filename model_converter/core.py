@@ -13,7 +13,7 @@ import errno
 
 from .backend import (FORMATS, capabilities, quantize_tiled, quantize_nvfp4_tiled,
                       NVFP4_TILE_ELEMENTS, STANDARD_TILE_ELEMENTS, versions)
-from .io import inspect, read_header, StreamWriter, TensorReader, SIZES
+from .io import file_identity, read_header, StreamWriter, TensorReader, SIZES
 from .formats import PRECISION_DTYPES, UNQUANTIZED_FORMATS
 from . import compact
 from .layouts import inspect_canonical, CanonicalReader, input_files
@@ -104,7 +104,7 @@ def plan(request, probe=True, emit=lambda e: None, cancelled=lambda: None):
         return _plan_local(request, probe=probe)
 
 
-def _plan_local(request, probe=True):
+def _plan_local(request, probe=True, identities=None):
     """Inspect local tensors and resolve the complete export plan."""
     request = Request(**asdict(request))
     request.source, request.output = absolute_paths(request.source, request.output)
@@ -115,7 +115,7 @@ def _plan_local(request, probe=True):
     if request.format not in (*FORMATS, *UNQUANTIZED_FORMATS):
         raise ValueError("Unsupported format; no silent fallback is permitted")
     tensors, source_metadata, source_layout = inspect_canonical(
-        request.source, detect=request.profile == "auto", allow_gptq=request.format == "original")
+        request.source, detect=request.profile == "auto", allow_gptq=request.format == "original", identities=identities)
     output = Path(request.output).resolve()
     if output.suffix != ".safetensors" or not output.parent.is_dir():
         raise ValueError("Output requires an existing directory and .safetensors suffix")
@@ -370,6 +370,23 @@ def _plan_layers(request, tensors, references, native):
     return entries, estimate, precision
 
 
+def _check_sources(identities, paths):
+    """Reject replacements and edits since inspection of the source headers."""
+    for path in paths:
+        if file_identity(Path(path).stat()) != identities[path]:
+            raise ValueError("Source changed during conversion")
+
+
+def row_intervals(shape):
+    """Yield whole small tensors or consecutive bounded row intervals."""
+    if not shape or math.prod(shape) <= STANDARD_TILE_ELEMENTS:
+        yield None, None
+        return
+    rows = max(1, STANDARD_TILE_ELEMENTS // math.prod(shape[1:]))
+    for start in range(0, shape[0], rows):
+        yield start, min(start + rows, shape[0])
+
+
 def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambda event: None):
     """Verify checkpoint metadata, storage shapes, and scale payloads before publication."""
     import torch
@@ -386,13 +403,9 @@ def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambd
     with TensorReader(path) as reader:
         def tiles(key, shape):
             """Read output tensors in bounded validation slices."""
-            if not shape or math.prod(shape) <= STANDARD_TILE_ELEMENTS:
-                yield reader.get_tensor(key)
-                return
-            rows = max(1, STANDARD_TILE_ELEMENTS // math.prod(shape[1:]))
-            for start in range(0, shape[0], rows):
+            for start, stop in row_intervals(shape):
                 cancelled()
-                yield reader.get_tensor(key, start, min(start + rows, shape[0]))
+                yield reader.get_tensor(key, start, stop)
 
         for index, entry in enumerate(layers):
             cancelled()
@@ -473,14 +486,7 @@ def convert(request, emit=lambda event: None, cancelled=lambda: None, work_dir=N
                 failure.conversion_report = report
                 raise failure from None
             if prepared.save_report:
-                try:
-                    emit({"event": "progress", "phase": "Saving JSON report", "fraction": .99})
-                    _publish_report(report, work_dir)
-                except Exception as error:
-                    report.update(status="failed", failure_stage="report_publication")
-                    failure = RuntimeError(f"Validated checkpoint saved at {prepared.output}, but report publication failed: {error}")
-                    failure.conversion_report = report
-                    raise failure from None
+                _save_report(report, work_dir, emit)
             return report
     with local_lease(request.source):
         return _convert_local(request, emit, cancelled, work_dir)
@@ -494,7 +500,9 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
     started = time.monotonic()
     request = Request(**asdict(request))
     emit({"event": "progress", "phase": "Checking model and available formats", "fraction": 0})
-    conversion_plan = _plan_local(request)
+    source_stats = {}
+    conversion_plan = _plan_local(request, identities=source_stats)
+    _check_sources(source_stats, source_stats)
     request = Request(**conversion_plan["request"])
     emit({"event": "progress", "phase": f"Using {request.device.upper()} · {conversion_plan['policy_selection']['label']}", "fraction": 0})
     emit({"event": "prepared", "device": request.device, "profile": request.profile,
@@ -515,8 +523,6 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
     cancelled()
     report = {"status": "running", "plan": conversion_plan, "layers": [], "fallbacks": [],
               "validation": {"structural": False, "model_loader": False, "generation": False}}
-    source_stats = {f: (Path(f).stat().st_size, Path(f).stat().st_mtime_ns)
-                    for e in conversion_plan["layers"] for f in input_files(e)}
     if request.optimization_mode == "gptq":
         from .calibration import inspect_activations, source_digest
         emit({"event": "progress", "phase": "Verify GPTQ calibration and source weights", "fraction": 0})
@@ -559,12 +565,9 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                       "fraction": .85 * (completed_bytes + fraction * size) / max(total_bytes, 1),
                       "completed": index, "total": len(conversion_plan["layers"]), "name": entry["name"]})
             checkpoint("Read source tensor")
-            stat = Path(entry["file"]).stat()
-            if (stat.st_size, stat.st_mtime_ns) != source_stats[entry["file"]]:
-                raise ValueError("Source changed during conversion")
-            with CanonicalReader(entry) as reader:
+            _check_sources(source_stats, input_files(entry))
+            with CanonicalReader(entry, source_stats) as reader:
                 mse = None
-                tensor = None
                 layer_format = entry["format"]
                 optimization_report = None
                 if entry["action"] == "quantize" and request.optimization_mode != "standard":
@@ -598,17 +601,6 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                         entry["shape"], entry["name"], layer_format, request.device, checkpoint,
                         convrot_group_size=entry.get("convrot_group_size") or 256,
                         group_scale_dtype=entry.get("group_scale_dtype") or "F32")
-                else:
-                    tensor = reader.get_tensor(entry["name"])
-                    checkpoint("Check source values")
-                    if not torch.isfinite(tensor).all():
-                        raise ValueError(f"Non-finite source tensor: {entry['name']}")
-                    if entry["action"] == "cast":
-                        stage = "cast"
-                        checkpoint(f"Cast tensor to {request.format.upper()}")
-                        tensor = tensor.to(torch.bfloat16 if entry["output_dtype"] == "BF16" else torch.float16)
-                        if not torch.isfinite(tensor).all():
-                            raise ValueError(f"Non-finite {request.format.upper()} output (dtype overflow): {entry['name']}. Choose a wider output dtype; no checkpoint was published.")
                 if entry["action"] == "quantize":
                     stage = "write"
                     for name, value in result.items():
@@ -616,10 +608,27 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                         writer.add(name, value)
                     del result, value
                 else:
-                    stage = "write"
-                    checkpoint("Write cast tensor" if entry["action"] == "cast" else "Write preserved tensor")
-                    writer.add(entry["name"], tensor)
-                del tensor
+                    def output_tiles():
+                        """Read, check and optionally cast one bounded row interval."""
+                        nonlocal stage
+                        for first, last in row_intervals(entry["shape"]):
+                            stage = "read"
+                            checkpoint("Check source values")
+                            tensor = reader.get_tensor(entry["name"], first, last)
+                            if not torch.isfinite(tensor).all():
+                                raise ValueError(f"Non-finite source tensor: {entry['name']}")
+                            if entry["action"] == "cast":
+                                stage = "cast"
+                                checkpoint(f"Cast tensor to {request.format.upper()}")
+                                tensor = tensor.to(torch.bfloat16 if entry["output_dtype"] == "BF16" else torch.float16)
+                                if not torch.isfinite(tensor).all():
+                                    raise ValueError(f"Non-finite {request.format.upper()} output (dtype overflow): {entry['name']}. Choose a wider output dtype; no checkpoint was published.")
+                            stage = "write"
+                            checkpoint("Write cast tensor" if entry["action"] == "cast" else "Write preserved tensor")
+                            yield tensor
+                            del tensor
+
+                    writer.add_tiles(entry["name"], entry["shape"], output_tiles())
             report["layers"].append({"name": entry["name"], "action": entry["action"], "format": entry["format"],
                                      "group_scale_dtype": entry.get("group_scale_dtype"),
                                      "convrot_group_size": entry.get("convrot_group_size"),
@@ -631,10 +640,7 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                 phase = "Saving original-precision tensors" if request.format == "original" else f"Saving {request.format.upper()} tensors"
             emit({"event": "progress", "phase": phase, "fraction": 0.85 * completed_bytes / max(total_bytes, 1),
                   "completed": index + 1, "total": len(conversion_plan["layers"]), "name": entry["name"]})
-        for source, expected in source_stats.items():
-            stat = Path(source).stat()
-            if (stat.st_size, stat.st_mtime_ns) != expected:
-                raise ValueError("Source changed during conversion")
+        _check_sources(source_stats, source_stats)
         if request.optimization_mode == "gptq":
             check_calibration()
         stage = "validate_and_publish"
@@ -670,8 +676,20 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
         "improved_objective_layers": sum(e["final_objective"] < e["balanced_objective"] for e in optimized)}
     if not request.save_report or defer_report:
         return report
-    emit({"event": "progress", "phase": "Saving JSON report", "fraction": .99})
-    return _publish_report(report, work_dir)
+    return _save_report(report, work_dir, emit)
+
+
+def _save_report(report, work_dir, emit):
+    """Keep the saved checkpoint visible when its separate report fails."""
+    try:
+        emit({"event": "progress", "phase": "Saving JSON report", "fraction": .99})
+        return _publish_report(report, work_dir)
+    except Exception as error:
+        report.update(status="failed", failure_stage="report_publication")
+        output = report["plan"]["request"]["output"]
+        failure = RuntimeError(f"Validated checkpoint saved at {output}, but report publication failed: {error}")
+        failure.conversion_report = report
+        raise failure from None
 
 
 def _publish_report(report, work_dir=None):

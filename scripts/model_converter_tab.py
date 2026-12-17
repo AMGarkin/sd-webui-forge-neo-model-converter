@@ -360,10 +360,14 @@ def build_tab():
 
         def monitor(job_id):
             """Poll the worker and update the status and result controls."""
+            if not job_id:
+                return {poll: gr.update(active=False)}
             try:
                 snapshot = jobs.snapshot(job_id)
             except KeyError:
-                return {poll: gr.update(active=False)}
+                return {poll: gr.update(active=False), start: gr.update(interactive=True),
+                        preview: gr.update(interactive=True), prepare_report: gr.update(interactive=False),
+                        status: "Job expired. Only the eight most recent completed jobs are retained."}
             progress_view = progress_html(snapshot, show_status=False)
             if not snapshot["done"]:
                 return {progress: progress_view, status: status_text(snapshot)}

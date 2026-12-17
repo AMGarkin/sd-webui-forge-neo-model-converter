@@ -169,7 +169,12 @@ class Jobs:
                                 job["message"] += f" Last operation: {operation['operation']}; tensor {operation['name']} {operation['shape']}."
                         job["events"].append({"event": "worker_exit", "exit_code": code, "message": job["message"]})
             except Exception as error:
-                # Never remove a live worker's files even if protocol collection fails.
+                # Drain the pipe so the worker can finish even after a malformed event.
+                try:
+                    while process.stdout.read(65536):
+                        pass
+                except (OSError, ValueError):
+                    process.stdout.close()
                 process.wait()
                 with self.lock:
                     job.update(status="failed", message=f"Could not monitor the conversion process: {error}")
@@ -237,9 +242,17 @@ class Jobs:
                     for warning in warnings:
                         log_console("Warning", warning)
                     job["done"] = True
+                    self.jobs[job_id] = self.jobs.pop(job_id)
+                    self._trim_completed()
 
         threading.Thread(target=collect, daemon=True).start()
         return job_id
+
+    def _trim_completed(self):
+        """Keep the last eight finished reports across abandoned UI sessions under the registry lock."""
+        completed = [key for key, job in self.jobs.items() if job["done"]]
+        for key in completed[:-8]:
+            del self.jobs[key]
 
     def snapshot(self, job_id):
         """Read a consistent UI snapshot of a worker job."""

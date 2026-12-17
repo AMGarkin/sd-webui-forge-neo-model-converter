@@ -17,8 +17,9 @@ import uuid
 import time
 from urllib.parse import urlparse
 
-from .sources import safe_relative, group_files, group_source, indexed_weight_files
-from .io import inspect, unique_object
+from .sources import safe_relative, group_files, group_source, indexed_weight_files, read_object
+from .io import inspect
+from .job_storage import JobLock
 
 SCHEMA = 1
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -44,9 +45,7 @@ def _json(path, data):
 
 def _read(path):
     """Read a cached JSON record when it is available."""
-    if path.stat().st_size > 100 * 1024**2:
-        raise ValueError("Source metadata exceeds the 100 MiB limit")
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    return read_object(path, 100)
 
 
 class SourceLease:
@@ -62,18 +61,11 @@ class SourceLease:
         lock = entry / ".source-lock"
         if lock.is_symlink() or self.marker.is_symlink():
             raise ValueError("Unsafe retained source lease path")
-        self.stream = lock.open("a+b")
         try:
-            self.stream.seek(0)
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(self.stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise ValueError("Retained source is in use by another job; retry after it finishes") from None
+            self.lock = JobLock(lock)
+        except BlockingIOError:
+            raise ValueError("Retained source is in use by another job; retry after it finishes") from None
+        try:
             if self.marker.exists():
                 try:
                     prior = _read(self.marker)
@@ -83,7 +75,7 @@ class SourceLease:
                     raise ValueError("Legacy interrupted source lease requires inspection before removal")
             _json(self.marker, {"protocol": "os-lock-v1", "owner": owner, "pid": os.getpid()})
         except BaseException:
-            self.stream.close()
+            self.lock.close()
             raise
 
     def owns(self):
@@ -96,7 +88,7 @@ class SourceLease:
             if self.owns():
                 self.marker.unlink()
         finally:
-            self.stream.close()
+            self.lock.close()
 
 
 def _validate_repo(repo):
@@ -192,7 +184,11 @@ def _download_file(repo, name, commit, target, expected, emit_bytes, cancelled):
                 cancelled()
                 hasher.update(chunk)
         if hasher.hexdigest() != digest:
-            raise ValueError(f"HF SHA256 mismatch; partial source retained for inspection: {name}")
+            rejected = partial.with_suffix("." + uuid.uuid4().hex + ".corrupt")
+            os.link(partial, rejected)
+            partial.unlink()
+            record.unlink()
+            raise ValueError(f"HF SHA256 mismatch for {name}; retry to download again. Rejected bytes retained at {rejected}")
     # Publishing a source is also no-clobber. A pre-existing file is never adopted.
     os.link(partial, target)
     partial.unlink()
@@ -401,7 +397,11 @@ class Acquisition:
             path = local(n)
             size = catalog["files"][n]["size"]
             record = records.get(n, {})
-            return path.is_file() and path.stat().st_size == size and record.get("size") == size and record.get("mtime_ns") == path.stat().st_mtime_ns
+            if not path.is_file():
+                return False
+            stat = path.stat()
+            return (stat.st_size == size == record.get("size") and record.get("mtime_ns") == stat.st_mtime_ns
+                    and record.get("inode", stat.st_ino) == stat.st_ino)
         def sizes(selected):
             """Determine the expected sizes of the selected repository files."""
             for n in selected:
@@ -454,27 +454,42 @@ class Acquisition:
             if target.exists():
                 raise ValueError(f"Retained cache file changed or has no ownership record; refusing to overwrite: {n}")
             self._event(f"Downloading {n} at {commit[:12]}")
-            # Cache hits are copied on Windows; account for their destination bytes
-            # and expose progress/cancellation rather than relying on symlinks.
+            # Stage under a private name. Record the verified file identity before
+            # publishing its hard link so a crash cannot leave an unowned target.
+            pending = target.with_name(".converter-" + uuid.uuid4().hex + ".part")
+            if pending.exists() or pending.is_symlink():
+                raise FileExistsError(pending)
+            try:
+                transfer(n, pending)
+                stat = pending.stat()
+                if pending.is_symlink() or stat.st_size != catalog["files"][n]["size"]:
+                    raise ValueError(f"HF download size/path mismatch: {n}")
+                records[n] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+                              "inode": stat.st_ino, "owner": self.owner}
+                self.manifest = {"schema": SCHEMA, **identity, "files": records, "complete": False}
+                _json(self.entry / "source-manifest.json", self.manifest)
+                os.link(pending, target)
+            finally:
+                pending.unlink(missing_ok=True)
+            completed += records[n]["size"]
+            self.cancelled()
+
+        def transfer(n, target):
+            """Download or copy from the shared cache without changing global files."""
             cached = try_to_load_from_cache(catalog["repo"], n, revision=commit)
             if isinstance(cached, str) and Path(cached).stat().st_size == catalog["files"][n]["size"] and not target.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
-                pending = target.with_name(".converter-copy-" + self.owner + ".part")
-                try:
-                    digest = hashlib.sha256()
-                    with Path(cached).open("rb") as src, pending.open("xb") as dst, Progress(total=catalog["files"][n]["size"]) as progress:
-                        while chunk := src.read(8 * 1024**2):
-                            self.cancelled()
-                            dst.write(chunk)
-                            digest.update(chunk)
-                            progress.update(len(chunk))
-                        dst.flush()
-                        os.fsync(dst.fileno())
-                    if catalog["files"][n].get("sha256") and digest.hexdigest() != catalog["files"][n]["sha256"]:
-                        raise ValueError(f"Shared HF cache checksum mismatch: {n}; global cache was not modified")
-                    os.link(pending, target)
-                finally:
-                    pending.unlink(missing_ok=True)
+                digest = hashlib.sha256()
+                with Path(cached).open("rb") as src, target.open("xb") as dst, Progress(total=catalog["files"][n]["size"]) as progress:
+                    while chunk := src.read(8 * 1024**2):
+                        self.cancelled()
+                        dst.write(chunk)
+                        digest.update(chunk)
+                        progress.update(len(chunk))
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if catalog["files"][n].get("sha256") and digest.hexdigest() != catalog["files"][n]["sha256"]:
+                    raise ValueError(f"Shared HF cache checksum mismatch: {n}; global cache was not modified")
                 path = target
             else:
                 if catalog["offline"]:
@@ -482,13 +497,9 @@ class Acquisition:
                 progress = Progress(total=catalog["files"][n]["size"])
                 path = Path(download_file(catalog["repo"], n, commit, target, catalog["files"][n],
                     lambda received: progress.update(received - progress.n), self.cancelled))
-            if path.resolve() != target.resolve() or target.stat().st_size != catalog["files"][n]["size"]:
+            if path.resolve() != target.resolve():
                 raise ValueError(f"HF download size/path mismatch: {n}")
-            records[n] = {"size": target.stat().st_size, "mtime_ns": target.stat().st_mtime_ns, "owner": self.owner}
-            completed += records[n]["size"]
-            self.manifest = {"schema": SCHEMA, **identity, "files": records, "complete": False}
-            _json(self.entry / "source-manifest.json", self.manifest)
-            self.cancelled()
+
         if group["index"]:
             # Inspect the index even during metadata-only preview. It is bounded
             # metadata, never weights, and its bytes were included in preflight.
@@ -581,7 +592,8 @@ class Acquisition:
         for n, spec in owned.items():
             target = self.entry.joinpath(*safe_relative(n).parts)
             if (target.is_symlink() or not target.resolve().is_relative_to(self.entry)
-                    or target.stat().st_size != spec["size"] or target.stat().st_mtime_ns != spec["mtime_ns"]):
+                    or target.stat().st_size != spec["size"] or target.stat().st_mtime_ns != spec["mtime_ns"]
+                    or target.stat().st_ino != spec["inode"]):
                 raise ValueError("Unsafe HF cleanup path; source retained")
         self.manifest["complete"] = False
         _json(self.entry / "source-manifest.json", self.manifest)

@@ -23,10 +23,17 @@ def unique_object(pairs):
     return result
 
 
-def read_header(path):
+def file_identity(stat):
+    """Identify a specific file and its last observed contents."""
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def read_header(path, identities=None):
     """Read and validate the metadata and tensor offsets in a safetensors file."""
     path = Path(path)
     with path.open("rb") as stream:
+        if identities is not None:
+            identities[str(path)] = file_identity(os.fstat(stream.fileno()))
         raw = stream.read(8)
         if len(raw) != 8:
             raise ValueError("Truncated safetensors header")
@@ -58,22 +65,20 @@ def read_header(path):
     return header, metadata
 
 
-def inspect(source, with_metadata=False, *, allow_gptq=False):
+def inspect(source, with_metadata=False, *, allow_gptq=False, identities=None):
     """Inspect and classify a local model source."""
-    from .sources import component_config, resolve_local, safe_relative, SHARD
+    from .sources import component_config, read_index, resolve_local, safe_relative, SHARD
     source, shard_files = resolve_local(source)
     if source.name.endswith(".safetensors.index.json"):
-        index = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+        index = read_index(source)
         mapping = index["weight_map"]
-        if not isinstance(mapping, dict) or not mapping or any(not isinstance(k, str) or not k or not isinstance(v, str) for k, v in mapping.items()):
-            raise ValueError("Empty or invalid shard map")
         files = {}
         for filename in set(mapping.values()):
             safe_relative(filename)
             path = (source.parent / filename).resolve(strict=True)
             if path.parent != source.parent or path.suffix != ".safetensors":
                 raise ValueError("Shard must be a safetensors file in the index directory")
-            files[path] = read_header(path)
+            files[path] = read_header(path, identities)
         # Validate standard shard numbering even for an explicit index.
         standard = [SHARD.fullmatch(p.name) for p in files]
         if any(standard):
@@ -82,7 +87,7 @@ def inspect(source, with_metadata=False, *, allow_gptq=False):
             if {int(m[2]) for m in standard} != set(range(1, int(standard[0][3]) + 1)):
                 raise ValueError("Incomplete indexed shard set")
     elif source.suffix == ".safetensors":
-        files = {p: read_header(p) for p in (shard_files or [source])}
+        files = {p: read_header(p, identities) for p in (shard_files or [source])}
         mapping = None
     else:
         raise ValueError("Only safetensors checkpoints and shard indexes are accepted")
@@ -138,11 +143,14 @@ class TensorReader:
     headers/offsets are validated before these ordinary positional reads.
     """
 
-    def __init__(self, path, specs=None):
+    def __init__(self, path, specs=None, identities=None):
         """Open an owned positional reader for the source tensor payload."""
         self.path = Path(path)
         self.specs = read_header(path)[0] if specs is None else specs
         self.stream = self.path.open("rb")
+        if identities is not None and file_identity(os.fstat(self.stream.fileno())) != identities[str(self.path)]:
+            self.stream.close()
+            raise ValueError("Source changed during conversion")
         raw = self.stream.read(8)
         if len(raw) != 8:
             self.stream.close()
@@ -205,6 +213,10 @@ class StreamWriter:
 
     def add(self, name, tensor):
         """Append one tensor and record its output offset."""
+        self.add_tiles(name, list(tensor.shape), (tensor,))
+
+    def add_tiles(self, name, shape, tiles):
+        """Append consecutive row tiles as a single tensor."""
         import torch
         if name in self.header:
             raise ValueError(f"Output tensor collision: {name}")
@@ -212,12 +224,19 @@ class StreamWriter:
                   torch.float8_e4m3fn: "F8_E4M3", torch.float8_e5m2: "F8_E5M2",
                   torch.int64: "I64", torch.int32: "I32", torch.int16: "I16",
                   torch.int8: "I8", torch.uint8: "U8", torch.bool: "BOOL"}
-        value = tensor.detach().cpu().contiguous()
         start = self.stream.tell()
-        raw = value.reshape(-1).view(torch.uint8).numpy()
-        self.stream.write(memoryview(raw))
-        self.header[name] = {"dtype": dtypes[value.dtype], "shape": list(value.shape),
-                             "data_offsets": [start, self.stream.tell()]}
+        dtype = None
+        for tensor in tiles:
+            value = tensor.detach().cpu().contiguous()
+            if dtype is None:
+                dtype = dtypes[value.dtype]
+            if dtype != dtypes[value.dtype] or list(value.shape[1:]) != list(shape[1:]):
+                raise ValueError(f"Inconsistent output tile: {name}")
+            self.stream.write(memoryview(value.reshape(-1).view(torch.uint8).numpy()))
+            del tensor, value
+        if dtype is None or self.stream.tell() - start != math.prod(shape) * SIZES[dtype]:
+            raise ValueError(f"Incomplete output tensor: {name}")
+        self.header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [start, self.stream.tell()]}
 
     def finish(self, validate, cancelled, emit=lambda event: None):
         """Validate and atomically publish the staged safetensors file."""

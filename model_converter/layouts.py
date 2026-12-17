@@ -56,9 +56,10 @@ def source_part(name, tensors, start=0, stop=None):
 class CanonicalReader:
     """Materialize at most one logical tensor (or requested row tile)."""
 
-    def __init__(self, entry):
+    def __init__(self, entry, identities=None):
         """Bind a reader to one canonical tensor specification."""
         self.entry = entry
+        self.identities = identities
 
     def __enter__(self):
         """Enter the canonical tensor reader context."""
@@ -79,12 +80,16 @@ class CanonicalReader:
             base = dict(e)
             del base["reshape"]
             base["shape"] = [sum(p["stop"] - p["start"] for p in e["parts"]), *e["parts"][0]["spec"]["shape"][1:]]
-            with CanonicalReader(base) as reader:
-                value = reader.get_tensor(name).reshape(e["reshape"])
-            return value if start is None else value[start:stop]
+            with CanonicalReader(base, self.identities) as reader:
+                if start is None:
+                    return reader.get_tensor(name).reshape(e["reshape"])
+                width = math.prod(base["shape"][1:])
+                first = start // width
+                value = reader.get_tensor(name, first, (stop + width - 1) // width)
+                return value.reshape(-1)[start - first * width:stop - first * width]
         if "parts" not in e:
             source_name = e.get("source_name", name)
-            with TensorReader(e["file"], {source_name: e}) as reader:
+            with TensorReader(e["file"], {source_name: e}, self.identities) as reader:
                 return reader.get_tensor(source_name, start, stop)
         first, last = (0, e["shape"][0]) if start is None else (start, stop)
         if last is None or not 0 <= first <= last <= e["shape"][0]:
@@ -95,7 +100,7 @@ class CanonicalReader:
             length = part["stop"] - part["start"]
             lo, hi = max(first, cursor), min(last, cursor + length)
             if lo < hi:
-                with TensorReader(part["spec"]["file"], {part["name"]: part["spec"]}) as reader:
+                with TensorReader(part["spec"]["file"], {part["name"]: part["spec"]}, self.identities) as reader:
                     value = reader.get_tensor(part["name"], part["start"] + lo - cursor, part["start"] + hi - cursor)
                 if output is None:
                     output = torch.empty([last - first, *e["shape"][1:]], dtype=value.dtype)
@@ -504,9 +509,9 @@ def canonicalize(tensors, config):
     return original_tensors, {"adapter": "universal-identity", "status": "EXPERIMENTAL / UNVERIFIED: unknown keys retained; no host compatibility established"}
 
 
-def inspect_canonical(source, *, detect=False, allow_gptq=False):
+def inspect_canonical(source, *, detect=False, allow_gptq=False, identities=None):
     """Inspect a checkpoint using the canonical layout adapters."""
-    tensors, metadata = inspect(source, with_metadata=True, allow_gptq=allow_gptq)
+    tensors, metadata = inspect(source, with_metadata=True, allow_gptq=allow_gptq, identities=identities)
     config = component_config(source)
     if any(name.endswith(".qweight") for name in tensors):
         layout = {"adapter": "gptq-identity", "status": "Packed GPTQ tensors retained",
@@ -522,7 +527,7 @@ def inspect_canonical(source, *, detect=False, allow_gptq=False):
         from .sources import ltx_connector_source
         from .extended_layouts import ltx_connectors
         handle = ltx_connector_source(source)
-        extra = inspect(handle)
+        extra = inspect(handle, identities=identities)
         extra = _mapped(extra, ltx_connectors(extra, component_config(handle)))
         if set(extra) & set(tensors):
             raise ValueError("LTX-2 connectors overlap transformer tensors")

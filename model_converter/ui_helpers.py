@@ -31,13 +31,12 @@ def discover_models(roots):
     """Discover selectable models below the configured host roots."""
     choices = {}
     excluded = {"lora", "loras", "lycoris", "vae", "vae_approx"}
-    for root in roots:
-        root = Path(root).resolve()
+    for root in dict.fromkeys(Path(root).resolve() for root in roots):
         if not root.is_dir() or root.name.casefold() in excluded:
             continue
         for directory, dirs, files in os.walk(root):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.casefold() not in excluded)
-            for group in local_sets(directory):
+            for group in local_sets(directory, files):
                 path = group_source(directory, group)
                 label = group["stem"] if group["index"] or any(SHARD.fullmatch(Path(n).name) for n in group["files"]) else path.name
                 from .huggingface import provenance

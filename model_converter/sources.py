@@ -72,23 +72,49 @@ def indexed_weight_files(group, weight_map):
     return sorted(indexed)
 
 
-def local_sets(directory):
-    """Discover valid single-file and sharded local checkpoints."""
+def read_object(path, limit_mb=16):
+    """Read one bounded metadata object with unique keys."""
+    from .io import unique_object
+    limit = limit_mb * 1024**2
+    if path.stat().st_size > limit:
+        raise ValueError(f"Metadata exceeds {limit_mb} MiB: {path}")
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"Metadata exceeds {limit_mb} MiB: {path}")
+    data = json.loads(raw, object_pairs_hook=unique_object)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object: {path}")
+    return data
+
+
+def read_index(path):
+    """Validate the structure shared by discovery and shard inspection."""
+    index = read_object(path, 100)
+    mapping = index.get("weight_map")
+    if not isinstance(mapping, dict) or not mapping or any(
+            not key or not isinstance(value, str) or not value for key, value in mapping.items()):
+        raise ValueError("Empty or invalid shard map")
+    return index
+
+
+def local_sets(directory, filenames=None, *, references=None):
+    """Discover checkpoint sets and optionally collect their shard references."""
     directory = Path(directory).resolve(strict=True)
-    names = [p.name for p in directory.iterdir() if p.is_file() and p.name.endswith(
-        (".safetensors", ".safetensors.index.json"))]
-    groups = group_files(names)
-    # Explicit indexes may reference nonstandard shard names. Hide those individual
-    # files in discovery, but never trust their mapping without inspection.
-    referenced = set()
+    if filenames is None:
+        filenames = (p.name for p in directory.iterdir() if p.is_file())
+    groups = group_files(n for n in filenames if n.endswith((".safetensors", ".safetensors.index.json")))
+    referenced = references if references is not None else {}
     for group in groups:
         if group["index"]:
             try:
-                data = json.loads((directory / group["index"]).read_text(encoding="utf-8"))
-                referenced.update(data["weight_map"].values())
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-    return [g for g in groups if g["index"] or not set(g["files"]) <= referenced]
+                mapping = read_index(directory / group["index"])["weight_map"]
+            except (OSError, ValueError, RecursionError) as error:
+                group["error"] = str(error)
+                continue
+            for name in set(mapping.values()):
+                referenced.setdefault(Path(name), set()).add(group["index"])
+    return [g for g in groups if g["index"] or any(Path(n) not in referenced for n in g["files"])]
 
 
 def group_source(directory, group):
@@ -109,9 +135,20 @@ def resolve_local(source):
         if len(groups) != 1:
             raise ValueError("Component directory has multiple or no weight sets; select a logical set/index explicitly")
         source = group_source(source, groups[0])
+    if source.suffix != ".safetensors":
+        return source, None
+    references = {}
+    filenames = None if SHARD.fullmatch(source.name) else (
+        p.name for p in source.parent.glob("*.safetensors.index.json") if p.is_file())
+    groups = local_sets(source.parent, filenames, references=references)
+    indexes = references.get(Path(source.name), set())
+    if len(indexes) > 1:
+        raise ValueError("Multiple indexes reference this shard; select an index explicitly")
+    if indexes:
+        return source.parent / next(iter(indexes)), None
     match = SHARD.fullmatch(source.name)
     if match:
-        groups = [g for g in local_sets(source.parent) if g["stem"] == match[1]]
+        groups = [g for g in groups if g["stem"] == match[1]]
         if len(groups) != 1 or groups[0]["error"]:
             raise ValueError(groups[0]["error"] if groups else "Shard set not found")
         group = groups[0]
@@ -123,16 +160,12 @@ def component_config(source):
     """Read data only; never import repository Python or trust_remote_code."""
     source, _ = resolve_local(source)
     config_path = source.parent / "config.json"
-    if config_path.is_file() and config_path.stat().st_size > 16 * 1024**2:
-        raise ValueError("Component config is too large")
-    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
-    if not isinstance(config, dict):
-        raise ValueError("Component config must be a JSON object")
+    config = read_object(config_path) if config_path.is_file() else {}
     # model_index is evidence of the declared component class, not a key map.
     for root in (source.parent, source.parent.parent):
         index = root / "model_index.json"
         if index.is_file():
-            data = json.loads(index.read_text(encoding="utf-8"))
+            data = read_object(index)
             entry = data.get(source.parent.name)
             if not config.get("_class_name") and isinstance(entry, list) and len(entry) == 2:
                 config["_class_name"] = entry[1]
