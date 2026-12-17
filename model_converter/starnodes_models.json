@@ -309,6 +309,23 @@
       "fp8_layers": [],
       "preserve_extended_metadata": false
     },
+    "Ideogram-4.6": {
+      "_note": "Ideogram 4.6. Preserve reference-image inputs, timestep and conditioning projections, indicator embeddings, and output layers.",
+      "blacklist": [
+        "bias",
+        "norm",
+        "indicator",
+        "input_proj",
+        "llm_cond_proj",
+        "t_embedding",
+        "adaln_proj",
+        "ref_latent_proj",
+        "final_layer"
+      ],
+      "w4a8_blacklist": [],
+      "w4a8_keep_fp32": [],
+      "w4a8_keep_fp16": []
+    },
     "Krea-2": {
       "_note": "SingleStreamDiT keys that must stay unquantized to prevent ComfyUI from mis-detecting shapes.",
       "blacklist": [

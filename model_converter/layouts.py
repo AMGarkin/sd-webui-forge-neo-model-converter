@@ -11,6 +11,7 @@ import re
 
 from . import engine_profiles, sensenova
 from .io import SIZES, TensorReader, inspect
+from .profile_detection import IDEOGRAM_46_SIGNATURE, is_kandinsky_imagesr
 from .sources import component_config
 
 SUPPORTED_CLASSES = {"MOSSImageTransformer", "FluxTransformer2DModel", "Flux2Transformer2DModel", "Flux2KleinTransformer2DModel",
@@ -340,6 +341,12 @@ def canonicalize(tensors, config):
         "krea2": ("first.weight", "txtfusion.projector.weight", "blocks.0.attn.wq.weight"),
         "ltx2": ("patchify_proj.weight", "audio_patchify_proj.weight", "transformer_blocks.0.attn1.to_q.weight"),
     }
+    if is_kandinsky_imagesr(tensors):
+        return tensors, {"adapter": "kandinsky-imagesr-identity", "status": "canonical baked ImageSR layout",
+                         "warnings": ["Kandinsky ImageSR 2.0 requires a ComfyUI loader with native ImageSR support. The audited Forge Neo has no ImageSR detector."]}
+    if tensors.keys() >= set(IDEOGRAM_46_SIGNATURE):
+        return tensors, {"adapter": "ideogram-4.6-identity", "status": "canonical Ideogram 4.6 reference-image layout",
+                         "warnings": ["Ideogram 4.6 requires a ComfyUI loader with reference-image support for this model. The audited Forge Neo has no Ideogram detector."]}
     for adapter, anchors in native_signatures.items():
         if all(k in tensors for k in anchors):
             return tensors, {"adapter":adapter+"-identity", "status":"complete original HF header/target namespace audited; generation is separate"}

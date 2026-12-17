@@ -65,7 +65,8 @@ def general_protection(name, optional=True, protect_lookup=True):
     """Return the first applicable lookup-table or general precision protection."""
     tables = {"embed", "embedding", "embeddings", "embed_tokens", "embed_tokens_per_layer",
               "embed_positions", "word_embeddings", "token_embedding", "tok_embeddings",
-              "position_embedding", "position_embeddings", "wte", "wpe", "shared", "modality_in"}
+              "position_embedding", "position_embeddings", "wte", "wpe", "shared", "modality_in",
+              "embed_image_indicator", "reference_latent_indicator"}
     if protect_lookup and any(segment in tables for segment in name.lower().split(".")[:-1]):
         return "Lookup-table safety: preserve embedding or lookup table"
     if not optional:

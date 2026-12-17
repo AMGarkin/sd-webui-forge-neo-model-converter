@@ -399,12 +399,18 @@ VLM policy.
 FLUX.2/Klein with W4A8/W6A8 selects include-MLP; other formats use the BFL policy.
 A manual policy takes priority.
 
-**Kandinsky ImageSR 2.0** selects the six attention and feed-forward projections
-per visual block and preserves the baked tables, patch embedding and final
-projection. Use **INT8 ConvRot**, fixed group 256, with a matching ImageSR
-checkpoint and the KandinskySR loader in ComfyUI. Start with a BF16 file
-prepared for that loader, with its architecture and baked timestep metadata.
-The profile selects the same 300 matrices as the inspected INT8 ConvRot release.
+**Kandinsky ImageSR 2.0** detects the released 50-block layout with baked
+conditioning. It selects six attention and feed-forward projections per block
+and preserves the baked tables, patch embedding and final projection. Start
+with the official baked BF16 transformer and **INT8 ConvRot**, fixed group 256,
+for ComfyUI with native ImageSR support. The profile is also available manually.
+
+**Ideogram 4.6** detects the canonical ComfyUI diffusion checkpoint with its
+reference-image projection and indicator embedding. The policy preserves the
+reference inputs, conditioning projection, timestep MLP, norms and final
+projection. Start with the official BF16 diffusion file and **INT8 ConvRot** in
+ComfyUI with Ideogram 4.6 support. The older **Ideogram-4** recipe remains
+available separately. The audited Forge Neo checkout has neither architecture.
 
 The manually selected **Text encoder** policy recognizes Qwen3-VL checkpoints
 with visual deepstack keys and without linear-attention keys. The variant

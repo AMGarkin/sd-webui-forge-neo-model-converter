@@ -2,9 +2,15 @@
 
 from . import engine_profiles
 
+KANDINSKY_FF_PROBE = "visual_transformer_blocks.0.feed_forward.in_layer.weight"
+IDEOGRAM_FINAL_PROBE = "final_layer.linear.weight"
+IDEOGRAM_46_SIGNATURE = ("embed_image_indicator.weight", "reference_latent_indicator.weight",
+                         "ref_latent_proj.weight", "layers.0.attention.qkv.weight", IDEOGRAM_FINAL_PROBE)
+
 # These signatures identify policy families. Canonicalization and loader
 # validation have their own contracts.
 DIFFUSION_SIGNATURES = {
+    "star:Ideogram-4.6": (IDEOGRAM_46_SIGNATURE,),
     "star:ERNIE-Image": (
         ("adaLN_modulation.1.weight", "layers.0.mlp.linear_fc2.weight", "layers.0.self_attention.to_q.weight"),
     ),
@@ -60,6 +66,20 @@ DIFFUSION_SIGNATURES = {
 }
 
 
+def is_kandinsky_imagesr(tensors):
+    """Recognize the released 50-block ImageSR layout with baked conditioning."""
+    bias = tensors.get("visual_embeddings.in_layer.bias") or {}
+    feed_forward = tensors.get(KANDINSKY_FF_PROBE) or {}
+    table = tensors.get("time_embed_table") or {}
+    return (tuple(bias.get("shape", ())) == (2560,)
+            and tuple(feed_forward.get("shape", ())) == (10240, 2560)
+            and tuple(table.get("shape", ())) == (26, 512)
+            and sum(key.startswith("visual_transformer_blocks.") and key.endswith(".visual_modulation_table")
+                    for key in tensors) == 50
+            and all(f"visual_transformer_blocks.{index}.visual_modulation_table" in tensors
+                    and f"visual_transformer_blocks.{index}.xattn_bias_table" in tensors for index in range(50)))
+
+
 def detect_diffusion_profile(tensors):
     """Detect a diffusion model family from its tensor signature."""
     normalized = {key.removeprefix("model.diffusion_model.").removeprefix("diffusion_model.").removeprefix("net."): spec
@@ -73,6 +93,8 @@ def detect_diffusion_profile(tensors):
                 else "star:minimax_h3_image")
     matches = {profile for profile, signatures in DIFFUSION_SIGNATURES.items()
                if any(keys.issuperset(signature) for signature in signatures)}
+    if is_kandinsky_imagesr(normalized):
+        matches.add("star:KandinskyImageSR")
     matches.update(profile for profile in engine_profiles.PROFILES if engine_profiles.matches(profile, normalized))
     if "star:LTX-2.5" in matches:
         matches.discard("star:LTX-Video (All Versions)")

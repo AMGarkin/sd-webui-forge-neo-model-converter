@@ -17,6 +17,7 @@ from .io import inspect, read_header, StreamWriter, TensorReader, SIZES
 from .formats import PRECISION_DTYPES, UNQUANTIZED_FORMATS
 from . import compact
 from .layouts import inspect_canonical, CanonicalReader, input_files
+from .profile_detection import IDEOGRAM_46_SIGNATURE, IDEOGRAM_FINAL_PROBE, KANDINSKY_FF_PROBE
 from .profiles import select_profile, resolve_detected_profile, universal_selection, dimension_anchor, qwen3vl_identity, PROFILES
 from .policies import PrecisionPolicy
 from .references import ReferenceProtection
@@ -282,6 +283,9 @@ def _plan_local(request, probe=True):
 def _plan_layers(request, tensors, references, native):
     """Select an action, storage format, and estimated size for each tensor."""
     precision = PrecisionPolicy(request, tensors)
+    row_anchors = {KANDINSKY_FF_PROBE}
+    if tensors.keys() >= set(IDEOGRAM_46_SIGNATURE):
+        row_anchors.add(IDEOGRAM_FINAL_PROBE)
     entries = []
     estimate = 0
     for name, spec in sorted(tensors.items()):
@@ -327,8 +331,10 @@ def _plan_layers(request, tensors, references, native):
             group_size = resolve_convrot_group(shape[1], request.convrot_group_size, request.dynamic_convrot) if layer_format in ADJUSTABLE_ROTATED_FORMATS else resolve_convrot_group(shape[1])
             group_label = (f"dynamic minimum {request.convrot_group_size} (maximum 1024)" if request.dynamic_convrot
                            else str(request.convrot_group_size)) if layer_format in ADJUSTABLE_ROTATED_FORMATS else "256"
-        if selected and request.protect_layers and dimension_anchor(name):
-            if storage_contract(layer_format, shape)[""]["shape"] != shape:
+        if selected and request.protect_layers and (dimension_anchor(name) or name in row_anchors):
+            stored_shape = storage_contract(layer_format, shape)[""]["shape"]
+            probe_axes = slice(1) if name in row_anchors else slice(None)
+            if stored_shape[probe_axes] != shape[probe_axes]:
                 selected = False
                 precision.block_assignment()
                 reason = "Preserve model-detection dimension anchor: packed/padded storage would change the shape read by the host"

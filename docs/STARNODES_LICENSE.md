@@ -5,7 +5,8 @@ https://github.com/Starnodes2024/comfyui-starnodes-modelconverter
 commit `b3852dae4383520c8c9aa2003795edf525d097fe` and the RMBG-3.0 recipe
 from commit `1810656675b0bc7872a29ee25377f3a7a6414d3c`. The Kandinsky ImageSR,
 Qwen3-VL variant, and HQ/MaxQ additions use profile data from commit
-`28290f43f958e4e09897005b1cdd325a27b84b9a`.
+`28290f43f958e4e09897005b1cdd325a27b84b9a`. The Ideogram 4.6 recipe uses
+profile data from commit `584bd2a00fe886b75fc9324177a8d5710a27a571`.
 This notice applies to that third-party data, not to the original project code.
 
 MIT License

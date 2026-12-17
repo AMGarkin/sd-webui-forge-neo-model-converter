@@ -19,6 +19,8 @@ RECIPE_SOURCES = {
     "RMBG-3.0": ("1810656675b0bc7872a29ee25377f3a7a6414d3c",
                  "d91f93f9ef3bb483abe2e276a3c1d64190b7301a634fd5f03d69eacad854e5f6"),
     **dict.fromkeys(("KandinskyImageSR", "Text-Encoder HQ", "Text-Encoder MaxQ"), STAR_REFRESH_SOURCE),
+    "Ideogram-4.6": ("584bd2a00fe886b75fc9324177a8d5710a27a571",
+                     "096bf0539dd7e7b223191737bf7e67aa98959fc62e4c93a7bb1c5e48ab08c74a"),
 }
 KANDINSKY_BLOCK_PROJECTION = re.compile(
     r"(?:model\.diffusion_model\.|diffusion_model\.)?visual_transformer_blocks\.\d+\."
