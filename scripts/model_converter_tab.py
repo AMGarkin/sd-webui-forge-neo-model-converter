@@ -28,7 +28,7 @@ from model_converter.io import inspect
 from model_converter.layouts import inspect_canonical
 from model_converter.huggingface import inventory as hf_inventory, provenance
 from model_converter.ui_helpers import (FORMAT_CHOICES, discover_models, model_folders, files_in_folder,
-                                        choice_value, selected_model_source, output_path, hf_output_path, progress_html,
+                                        choice_value, inventory_path, selected_model_source, output_path, hf_output_path, progress_html,
                                         report_summary, status_text, summary)
 
 
@@ -61,12 +61,31 @@ def host_roots():
     return {category: paths[0] for category, paths in host_directories().items()}
 
 
-def model_choices():
-    """Discover the local models available in the Forge tab."""
+def model_roots():
+    """Collect server-configured roots for discovery and manual source selection."""
     roots = [Path(base) / category for base in (models_path, Path(script_path) / "models")
              for category in ("Stable-diffusion", "text_encoder")]
-    return discover_models([*roots, HF_CACHE,
-                            *(path for paths in host_directories().values() for path in paths)])
+    return [*roots, HF_CACHE, *(path for paths in host_directories().values() for path in paths)]
+
+
+def model_choices():
+    """Discover the local models available in the Forge tab."""
+    return discover_models(model_roots())
+
+
+def local_source(value, folder):
+    """Authorize a local source against Forge's inventory and active modules."""
+    models = model_choices()
+    try:
+        from modules.sd_models import model_data
+    except ImportError:
+        pass
+    else:
+        for path in model_data.forge_loading_parameters.get("additional_modules", ()):
+            path = Path(path).resolve()
+            if path.suffix == ".safetensors":
+                models.append((f"Forge/{path.parent.name}/{path.name}", str(path)))
+    return selected_model_source(value, folder, models, script_path, roots=[models_path, *model_roots()])
 
 
 def host_temp_dir():
@@ -106,12 +125,12 @@ def build_tab():
                                        value="Local disk", label="Source")
                 with gr.Group() as local_inputs:
                     with gr.Row():
-                        folder = gr.Dropdown(choices=folders, value=initial_folder, label="Model folder", scale=8, allow_custom_value=True)
+                        folder = gr.Dropdown(choices=folders, value=initial_folder, label="Model folder", scale=8)
                         refresh = ToolButton(value="\U0001f504", elem_id="model_converter_refresh",
                                              tooltip="Refresh model folders and files")
                     source = gr.Dropdown(choices=files_in_folder(inventory, initial_folder), allow_custom_value=True,
                                          label="Source model file", value=None,
-                                         info="Select the original weights to convert or paste their full path.")
+                                         info="Select weights or paste a full path under Forge models or a configured model directory.")
                 with gr.Group(visible=False) as hf_inputs:
                     hf_repo = gr.Textbox(label="Hugging Face repository", placeholder="OpenMOSS-Team/MOSS-Image-SFT")
                     hf_revision = gr.Textbox(label="Revision (optional)", placeholder="main, tag or immutable commit")
@@ -319,7 +338,7 @@ def build_tab():
                 else:
                     if not src or not clean_path(src):
                         raise ValueError("Select a model or paste its file path first.")
-                    src = selected_model_source(src, selected_folder, model_choices(), script_path)
+                    src = local_source(src, selected_folder)
                     origin = provenance(src)
                 target = (hf_output_path(origin, fmt, models_path, dst, write_report, base_dir=script_path, roots=host_roots())
                           if origin else output_path(src, fmt, dst, write_report, base_dir=script_path))
@@ -425,19 +444,15 @@ def build_tab():
         def select_folder(selected_folder):
             """Update the available source files for the selected folder."""
             choices = model_choices()
-            if selected_folder:
-                selected_folder = resolve_source(selected_folder, script_path, model_folders(choices))
-            if selected_folder and Path(clean_path(selected_folder)).is_dir():
-                choices += discover_models([clean_path(selected_folder)])
-            return gr.update(choices=files_in_folder(choices, clean_path(selected_folder)), value=None)
+            selected_folder = inventory_path(selected_folder, model_folders(choices), script_path)
+            return gr.update(choices=files_in_folder(choices, selected_folder), value=None)
 
         def refresh_models(selected_folder, selected_file):
             """Refresh local source choices from the host model directories."""
             models = model_choices()
             choices = model_folders(models)
-            if selected_folder:
-                selected_folder = resolve_source(selected_folder, script_path, choices)
-            if selected_folder not in {path for _, path in choices}:
+            selected_folder = inventory_path(selected_folder, choices, script_path)
+            if selected_folder is None:
                 selected_folder = choices[0][1] if choices else None
             files = files_in_folder(models, selected_folder)
             if selected_file not in {path for _, path in files}:
@@ -492,6 +507,7 @@ def build_tab():
                 if not paths:
                     raise ValueError("Select an original standalone text encoder in Forge's VAE / Text Encoder dropdown first.")
                 models = model_choices()
+                models.extend((f"Forge/{path.parent.name}/{path.name}", str(path)) for path in paths)
                 current = None
                 if choice_value(SOURCE_CHOICES, kind) == "local" and clean_path(selected_source):
                     try:
@@ -503,8 +519,6 @@ def build_tab():
                     raise ValueError("Forge has several original encoders selected. Pick the one to convert under Source model file. "
                                      f"Choices are {', '.join(path.name for path in paths)}.")
                 directory = str(src.parent)
-                if str(src) not in {path for _, path in models}:
-                    models.append((f"Forge/{src.parent.name}/{src.name}", str(src)))
                 return ("Local disk", gr.update(choices=model_folders(models), value=directory),
                         gr.update(choices=files_in_folder(models, directory), value=str(src)),
                         gr.skip() if src == current else "", f"Source selected from Forge. {src.name}")
@@ -525,7 +539,7 @@ def build_tab():
                     active = None
                 if active and not active["done"]:
                     raise ValueError("Wait for the current conversion to finish before capturing activations.")
-                src = Path(selected_model_source(selected_source, selected_folder, model_choices(), script_path))
+                src = Path(local_source(selected_source, selected_folder))
                 examples, provenance = calibration_examples(choice_value(EXAMPLE_SOURCES, example_choice), dataset, prompts)
                 from model_converter.forge_calibration import capture_loaded_encoder
                 folder_path = Path(models_path) / "ModelConverterCalibration"
@@ -598,7 +612,7 @@ def build_tab():
                     if not src:
                         return ("Select a source model to show available profile rules.",
                                 gr.update(interactive=False), gr.update(interactive=False))
-                    actual = selected_model_source(src, selected_folder, model_choices(), script_path)
+                    actual = local_source(src, selected_folder)
                     tensors, _, layout = inspect_canonical(actual, detect=True)
                     origin = provenance(actual) or {}
                     selected_profile = resolve_detected_profile(layout["detected_profile"], fmt, origin.get("repo", ""))

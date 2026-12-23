@@ -46,7 +46,11 @@ searchable. Refresh after adding files. Quoted Windows paths are accepted.
 Discovery includes nonempty `Stable-diffusion` and `text_encoder` trees under
 Forge's model roots, configured external diffusion/text-encoder directories, and
 retained converter downloads. LoRA/LyCORIS and VAE folders are excluded by name.
-Other files remain accessible by full path. Inventory is not a compatibility check.
+Paste a full path for other weights under Forge's model roots or configured
+diffusion and text-encoder directories. The folder picker only lists discovered
+directories. To use an external directory, add it to Forge's model search paths
+or use the CLI. Links that leave a model root are excluded from discovery.
+Inventory is not a compatibility check.
 
 Inputs can be unquantized BF16/FP16/FP32 safetensors weights, complete numbered
 shard sets, explicit shard indexes, or component directories with one unambiguous

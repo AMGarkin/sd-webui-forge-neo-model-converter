@@ -35,7 +35,10 @@ def discover_models(roots):
         if not root.is_dir() or root.name.casefold() in excluded:
             continue
         for directory, dirs, files in os.walk(root):
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.casefold() not in excluded)
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.casefold() not in excluded
+                             and (Path(directory) / d).resolve().is_relative_to(root))
+            files = [name for name in files if name.endswith((".safetensors", ".safetensors.index.json"))
+                     and (Path(directory) / name).resolve().is_relative_to(root)]
             for group in local_sets(directory, files):
                 path = group_source(directory, group)
                 label = group["stem"] if group["index"] or any(SHARD.fullmatch(Path(n).name) for n in group["files"]) else path.name
@@ -62,25 +65,53 @@ def model_folders(models):
                    for path, label in folders.items()), key=lambda item: item[0].casefold())
 
 
+def inventory_path(value, choices, base_dir=None):
+    """Match submitted labels or paths without probing the submitted location."""
+    if not clean_path(value):
+        return None
+    key = Path(clean_path(value))
+    absolute = Path(base_dir) / key if base_dir else key
+    matches = {path for label, path in choices if key == Path(label) or absolute == Path(path)}
+    if len(matches) > 1:
+        raise ValueError("Ambiguous model selection. Paste the absolute path.")
+    return next(iter(matches), None)
+
+
 def files_in_folder(models, folder):
     """Filter the source choices to the selected folder."""
+    folder = inventory_path(folder, model_folders(models))
     if not folder:
         return []
-    folder = Path(resolve_source(folder, choices=model_folders(models)))
+    folder = Path(folder)
     return sorted({(Path(label).name, str(Path(path).resolve())) for label, path in models
                    if Path(path).resolve().parent == folder}, key=lambda item: item[0].casefold())
 
 
-def selected_model_source(value, folder, models, host_root):
-    """Resolve the selected or manually entered model path."""
-    value = clean_path(value)
-    folder = clean_path(folder)
-    if folder:
-        folder = resolve_source(folder, base_dir=host_root, choices=model_folders(models))
-    if folder and Path(clean_path(folder)).is_dir():
-        models = [*models, *discover_models([clean_path(folder)])]
-    base = folder if folder and Path(value).parent == Path(".") else host_root
-    return resolve_source(value, base_dir=base, choices=[*models, *files_in_folder(models, folder)])
+def selected_model_source(value, folder, models, host_root, *, roots=()):
+    """Select a server-owned inventory entry or walk a pasted path under a model root."""
+    folder = inventory_path(folder, model_folders(models), host_root)
+    selected = inventory_path(value, [*models, *files_in_folder(models, folder)], host_root)
+    if selected:
+        return selected
+    requested = Path(clean_path(value))
+    if not clean_path(value) or ".." in requested.parts:
+        raise ValueError("Select a model or enter a path without parent traversal.")
+    base = folder if requested.parent == Path(".") else None
+    requested = Path(base or host_root) / requested
+    for directory in (Path(host_root) / "models", *roots):
+        root = Path(directory).resolve()
+        if not requested.is_relative_to(root):
+            continue
+        # Use actual directory entries for every step, including on case-insensitive hosts.
+        current = root
+        for part in requested.relative_to(root).parts:
+            entry = next((p for p in current.iterdir() if Path(p.name) == Path(part)), None)
+            if entry is None or not entry.resolve().is_relative_to(root):
+                raise ValueError("Model path is missing or leaves its configured directory.")
+            current = entry.resolve()
+        if current.is_dir() or (current.name.endswith((".safetensors", ".safetensors.index.json")) and current.is_file()):
+            return str(current)
+    raise ValueError("Choose a model under Forge's models folder or a configured model directory.")
 
 
 def output_path(source, format, override="", save_report=False, base_dir=None):
