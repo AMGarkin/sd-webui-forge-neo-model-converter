@@ -7,7 +7,7 @@ GROUPED_INT8_BITS = {"w3a8_int8": 3, "asym_w4a8_int8": 4, "w5a8_int8": 5, "w6a8_
 FORMATS = ("float8_e4m3fn", "float8_e5m2", "int8_tensorwise", "int8_convrot",
            *GROUPED_INT8_BITS, "convrot_w4a4", "nvfp4", "mxfp8")
 PRECISION_DTYPES = {"bf16": "BF16", "fp16": "F16"}
-UNQUANTIZED_FORMATS = ("original", *PRECISION_DTYPES)
+UNQUANTIZED_FORMATS = ("original", "repack", *PRECISION_DTYPES)
 ROTATED_FORMATS = ("int8_convrot", *GROUPED_INT8_BITS, "convrot_w4a4")
 ADJUSTABLE_ROTATED_FORMATS = ("int8_convrot", "convrot_w4a4")
 CONVROT_GROUP_SIZES = (4, 16, 64, 256, 1024)

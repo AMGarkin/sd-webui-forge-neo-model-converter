@@ -1,5 +1,6 @@
 """Explicit Kitchen APIs and canonical ComfyUI serialization."""
 
+from . import noop
 import importlib.metadata
 import json
 import platform
@@ -13,7 +14,7 @@ STANDARD_TILE_ELEMENTS = 1024 * 1024
 NVFP4_TILE_ELEMENTS = STANDARD_TILE_ELEMENTS
 
 
-def quantize_nvfp4_tiled(read_rows, shape, name, device, checkpoint=lambda stage: None,
+def quantize_nvfp4_tiled(read_rows, shape, name, device, checkpoint=noop,
                          tile_elements=NVFP4_TILE_ELEMENTS):
     """Two-pass global-scale export with bounded FP32 working buffers.
 
@@ -69,7 +70,7 @@ def quantize_nvfp4_tiled(read_rows, shape, name, device, checkpoint=lambda stage
             name + "_scale_2": scale.cpu(), name.removesuffix("weight") + "comfy_quant": config}, squared_error / (n * k)
 
 
-def quantize(weight, name, format, device, checkpoint=lambda stage: None, convrot_group_size=256, group_scale_dtype="F32"):
+def quantize(weight, name, format, device, checkpoint=noop, convrot_group_size=256, group_scale_dtype="F32"):
     """Quantize one weight and serialize its canonical tensors."""
     import comfy_kitchen as ck
     resolve_convrot_group(1024, convrot_group_size)
@@ -79,7 +80,7 @@ def quantize(weight, name, format, device, checkpoint=lambda stage: None, convro
         return _quantize(weight, name, format, device, checkpoint, convrot_group_size, group_scale_dtype)
 
 
-def quantize_tiled(read_rows, shape, name, format, device, checkpoint=lambda stage: None,
+def quantize_tiled(read_rows, shape, name, format, device, checkpoint=noop,
                    convrot_group_size=256, group_scale_dtype="F32", tile_elements=STANDARD_TILE_ELEMENTS):
     """Quantize row tiles while keeping only the packed layer and one working tile in memory."""
     import comfy_kitchen as ck

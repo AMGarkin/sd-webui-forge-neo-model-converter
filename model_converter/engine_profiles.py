@@ -1,4 +1,4 @@
-"""Projection selections for independently audited Forge Neo model engines."""
+"""Projection selections for audited model layouts and their target loaders."""
 
 from typing import NamedTuple
 
@@ -10,10 +10,17 @@ class EngineProfile(NamedTuple):
     projections: str
 
 
+FLASH = "kandinsky-imagesr-flash"
 MING = "ming-image-design"
 PAN2_TEXT = "pan2-text-encoder"
 IRIS_Z_ANCHOR = "modality_in.weight"
 PROFILES = {
+    FLASH: EngineProfile(
+        "Kandinsky ImageSR 2.0 Flash",
+        "Convert fused QKV, attention output and both feed-forward matrices in 47 blocks. Preserve bridge and baked tables.",
+        ("bridge.weight", "bridge_bias", "visual_transformer_blocks.0.self_attention.qkv.weight"),
+        r"visual_transformer_blocks\.\d+\.(?:self_attention\.(?:qkv|out_layer)|feed_forward\.(?:in_layer|out_layer))\.weight",
+    ),
     "iris-3b": EngineProfile(
         "Iris 3B", "Convert trunk and selected pixel-stage projections. Preserve conditioning and the pixel MLP.",
         ("s_embedder.proj.weight", "pixel_embedder.proj.weight", "y_pos_embedding", "blocks.0.attn.q_proj_x.weight"),
@@ -57,10 +64,36 @@ def is_ming_design(tensors):
                     for name in ("all_x_embedder.2-1.weight", "x_embedder.weight")))
 
 
+def flash_layout(tensors):
+    """Validate the variable attention and MLP widths of the released Flash transformer."""
+    def shape(key):
+        """Read a matrix or table shape without loading weights."""
+        return tensors.get(key, {}).get("shape", [])
+
+    if (shape("bridge.weight") != [2560, 2560] or shape("bridge_bias") != [2560]
+            or shape("time_embed_table") != [26, 512] or shape("visual_embeddings.in_layer.bias") != [2560]
+            or {k.split(".")[1] for k in tensors if k.startswith("visual_transformer_blocks.")} != {str(i) for i in range(47)}):
+        return False
+    for i in range(47):
+        root = f"visual_transformer_blocks.{i}."
+        qkv = shape(root + "self_attention.qkv.weight")
+        ff = shape(root + "feed_forward.in_layer.weight")
+        if (len(qkv) != 2 or qkv[1] != 2560 or not 0 < qkv[0] <= 7680 or qkv[0] % 768
+                or len(ff) != 2 or ff[1] != 2560 or not 0 < ff[0] <= 10240 or ff[0] % 256
+                or shape(root + "self_attention.out_layer.weight") != [2560, qkv[0] // 3]
+                or shape(root + "feed_forward.out_layer.weight") != [2560, ff[0]]
+                or shape(root + "visual_modulation_table") != [26, 15360]
+                or shape(root + "xattn_bias_table") != [26, 2560]):
+            return False
+    return True
+
+
 def matches(profile, tensors):
     """Check the tensor signature for an engine-specific profile."""
     if not all(name in tensors for name in PROFILES[profile].anchors):
         return False
+    if profile == FLASH:
+        return flash_layout(tensors)
     if profile == MING:
         return is_ming_design(tensors)
     if profile == PAN2_TEXT:

@@ -33,7 +33,7 @@ def ctq_choices():
 
 
 def tools_protection(name):
-    """Implement the owner's general selection criteria without copying GPL code.
+    """Identify sensitive modules using general layer selection rules.
 
     Check name segments, rather than an attention/MLP projection allowlist.
     Modulation, SwiGLU gate projections, main-stream refiners and embedding

@@ -2,7 +2,8 @@
 
 import re
 
-from .catalog import CatalogProfile
+from .catalog import CatalogProfile, qwen_recipe
+from .profiles import bonsai_layout
 from .formats import FORMATS
 from .reference_data import ctq_data, ctq_filter, TOOLS_SOURCE, TOOLS_COMMIT
 from . import compact, engine_profiles, sensenova
@@ -72,8 +73,15 @@ class ReferenceProtection:
                 raise ValueError(f"Input does not match the {engine_profiles.PROFILES[profile].label} layout")
         elif profile != "universal" and not self.compact:
             raise ValueError(f"Unsupported model profile: {profile}")
-        self.star = CatalogProfile("star:" + star_name, pruned,
-                                   tensors=tensors if profile == "star:Text-Encoder" else ()) if star_name else None
+        if profile == "star:Bonsai Image 4B" and tensors and not bonsai_layout(tensors):
+            raise ValueError("Bonsai Image 4B requires unpacked Klein 4B weights with 5 double and 20 single blocks")
+        self.qwen_option = profile in ("star:Text-Encoder", "ctq:qwen_vlm", "ctq:qwen35")
+        self.qwen = qwen_recipe(tensors) if self.qwen_option and tensors and protect_model and use_profile_formats else None
+        if self.qwen:
+            # Star selects all language blocks, whereas the conservative CTQ policy skips the boundaries.
+            filters = ()
+        self.star = CatalogProfile("star:" + star_name, pruned, qwen=self.qwen,
+                                   tensors=tensors if profile == "star:Text-Encoder" or self.qwen else ()) if star_name else None
         self.filters = filters
         self.rules = []
         self.dynamic_blocks = {}
@@ -136,6 +144,16 @@ class ReferenceProtection:
                 reasons.append("Native conservative Anima profile preserves adaptive modulation")
         return reasons
 
+    def internal_projection(self, name):
+        """Exempt only known internal projections and audited INT8 tables from general exclusions."""
+        if not self.protect_model:
+            return False
+        if self.profile == engine_profiles.FLASH:
+            return bool(re.fullmatch(engine_profiles.PROFILES[self.profile].projections, name))
+        if self.qwen and name in ("model.language_model.embed_tokens.weight", "lm_head.weight"):
+            return True
+        return bool(self.star and self.star.internal_output(name))
+
     def format_override(self, name, format):
         """Apply an enabled reference format override to an eligible weight."""
         if self.compact and self.use_profile_formats and name in compact.FORMATS:
@@ -146,7 +164,7 @@ class ReferenceProtection:
     @property
     def format_overrides_available(self):
         """Report whether the active recipe has per-layer format assignments."""
-        return self.compact or bool(self.star and any(self.star.recipe.get(field) for field, _ in self.star.overrides))
+        return self.compact or (self.qwen_option and self.protect_model) or bool(self.star and any(self.star.recipe.get(field) for field, _ in self.star.overrides))
 
     @property
     def extra_available(self):
@@ -175,7 +193,7 @@ class ReferenceProtection:
                         "pattern_matches": self.pattern_matches, "final_language_blocks": self.dynamic_blocks},
                 "general_criteria": {"source": TOOLS_SOURCE, "commit": TOOLS_COMMIT,
                     "implementation": "independent name-criterion implementation; no upstream Python copied",
-                    "adaptations": "all eligible linear weights, not indexed blocks only; original lookup tables retained; t_emb uses an underscore boundary to avoid text_embeddings_connector"},
+                    "adaptations": "all eligible linear weights, not indexed blocks only; lookup tables retained except audited opt-in Qwen INT8 embeddings; t_emb uses an underscore boundary to avoid text_embeddings_connector"},
                 "covered_formats": list(FORMATS),
                 "precedence": "storage/loader and family protection > general eligibility > user precision rules > reference format recipe > selected format",
                 "dtype_policy": "all protected tensors retain source dtype and values"}
@@ -195,6 +213,10 @@ class ReferenceProtection:
         source_notes = self.star.notes(tensors) if self.star else []
         notes = source_notes if self.protect_model else [note for note in source_notes
             if self.use_profile_formats and ("AWQ" in note or "tensorwise INT4" in note)]
+        if self.qwen:
+            notes.append(f"Star {self.qwen}: all language blocks are eligible. INT8 ConvRot groups for embeddings, heads and eligible vision layers follow the profile (256, 64 or 16). Sensitive gates and merger retain source precision.")
+        elif self.qwen_option and self.use_profile_formats and tensors:
+            notes.append("Qwen format overrides inactive: expected the supported Qwen3.5 9B or Qwen3-VL 4B layout with model protection enabled.")
         for filter_name in self.filters if self.protect_model else ():
             matches = [count for key, count in self.pattern_matches.items() if key.startswith(filter_name + ":")]
             if matches and not any(matches) and not self.dynamic_blocks:
@@ -220,6 +242,6 @@ class ReferenceProtection:
         # mismatched recipes and unimplemented requested features are warnings.
         """Return actionable warnings for mismatched or unsupported policy rules."""
         return [note for note in self.notes(tensors)
-                if ((self.protect_model and "no protection patterns matched" in note)
+                if (note.startswith("Qwen format overrides inactive") or (self.protect_model and "no protection patterns matched" in note)
                     or (self.protect_model and "no model-specific protection patterns matched" in note)
                     or (self.use_profile_formats and ("AWQ is not" in note or "tensorwise INT4" in note)))]

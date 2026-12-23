@@ -20,7 +20,74 @@
     "nvfp4_group_size": null,
     "preserve_extended_metadata": false
   },
+  "qwen_text": {
+    "blacklist": [
+      "bias",
+      "norm",
+      "scale",
+      "token_embedding",
+      "position_embedding",
+      "shared.weight",
+      "final_layer_norm",
+      "text_model.embeddings",
+      "pos_embed",
+      "patch_embed",
+      "in_proj_a",
+      "in_proj_b",
+      "visual.merger",
+      "mtp.fc",
+      "A_log",
+      "linear_attn.norm"
+    ],
+    "keep_fp32": [
+      "A_log",
+      "linear_attn.norm"
+    ],
+    "int8_convrot_layers": [
+      "embed_tokens",
+      "lm_head",
+      "visual."
+    ],
+    "variants": [
+      {
+        "when_has": [
+          "visual.deepstack_merger_list."
+        ],
+        "when_missing": [
+          "linear_attn."
+        ],
+        "blacklist_add": [
+          "visual."
+        ],
+        "int8_convrot_layers": [
+          "embed_tokens",
+          "lm_head"
+        ]
+      }
+    ]
+  },
   "models": {
+    "Bonsai Image 4B": {
+      "blacklist": [
+        "bias",
+        "txt_attn",
+        "img_in",
+        "txt_in",
+        "time_in",
+        "vector_in",
+        "guidance_in",
+        "final_layer",
+        "class_embedding",
+        "single_stream_modulation",
+        "double_stream_modulation_img",
+        "double_stream_modulation_txt"
+      ],
+      "fp8_layers": [],
+      "preserve_extended_metadata": false,
+      "w4a8_blacklist": [],
+      "w4a8_keep_fp32": [],
+      "w4a8_keep_fp16": []
+    },
     "KandinskyImageSR": {
       "_note": "Kandinsky ImageSR 2.0. Preserve the baked timestep and modulation tables, patch embedding, final projection, biases, and norms.",
       "blacklist": [

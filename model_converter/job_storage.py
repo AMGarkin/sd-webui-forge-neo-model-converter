@@ -42,7 +42,7 @@ def cleanup_stale_jobs(temp_dir):
     warnings = []
     temp_dir = Path(temp_dir).resolve()
     for root in temp_dir.glob("model-converter-job-*"):
-        if (root.is_symlink() or getattr(root, "is_junction", lambda: False)()
+        if (root.is_symlink() or (hasattr(root, "is_junction") and root.is_junction())
                 or root.resolve().parent != temp_dir or not root.is_dir()):
             continue
         locks = []

@@ -1,5 +1,6 @@
 """Record real linear inputs from a caller-provided text conditioning forward."""
 
+from . import noop
 from contextlib import ExitStack, closing
 import json
 from pathlib import Path
@@ -100,5 +101,9 @@ def capture_activations(source, output, modules, batches, forward, *, rows=2048,
                     if stream.readinto(raw) != len(raw):
                         raise ValueError(f"Truncated captured activations for {name}")
                 writer.add(name, value)
-            writer.finish(lambda path: inspect_activations(path, entries), lambda: None)
+            def verify_capture(path):
+                """Check the staged activations against the captured layers."""
+                return inspect_activations(path, entries)
+
+            writer.finish(verify_capture, noop)
     return {"path": str(output), "captured": len(entries), "unobserved": sorted(name for name, count in counts.items() if not count)}

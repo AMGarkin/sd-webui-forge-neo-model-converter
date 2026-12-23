@@ -1,5 +1,6 @@
 """Activation-guided rounding using the exporter's fixed quantization scales."""
 
+from . import noop
 import math
 
 import torch
@@ -11,7 +12,7 @@ from .optimization import _encode, _grouped_grid, _levels, _rotate, _units
 TOKEN_TILE = 256
 
 
-def _inverse_factor(samples, device, checkpoint=lambda stage: None, *, format=None, group=256):
+def _inverse_factor(samples, device, checkpoint=noop, *, format=None, group=256):
     """Build the inverse factor used for column compensation."""
     width = samples.shape[1]
     hessian = torch.zeros((width, width), dtype=torch.float32, device=device)

@@ -13,6 +13,7 @@ from modules.ui_components import ToolButton
 
 from model_converter.core import Request
 from model_converter.calibration_prompts import DEFAULT_DATASET, EXAMPLE_SOURCES, calibration_examples
+from model_converter.removal import PRESETS, COMPONENTS, savings_table
 from model_converter.formats import UNQUANTIZED_FORMATS
 from model_converter.optimization import GPTQ_FORMATS, MODE_CHOICES, OPTIMIZER_CHOICES, THOROUGH_FORMATS
 from model_converter.console import log_console
@@ -20,13 +21,13 @@ from model_converter.diagnostics import exception_message
 from model_converter.jobs import Jobs
 from model_converter.job_storage import cleanup_stale_jobs
 from model_converter.paths import clean_path, resolve_source
-from model_converter.profiles import profile_description, resolve_detected_profile, qwen3vl_identity
+from model_converter.profiles import profile_description, resolve_detected_profile, qwen3vl_identity, ministral_identity, gemma2_label, gemma2_prefix, bonsai_source
 from model_converter.policies import PRECISION_CHOICES
 from model_converter.profile_registry import model_profile_choices, canonical_ui_profile, profile_label
 from model_converter.references import ReferenceProtection
 from model_converter.io import inspect
 from model_converter.layouts import inspect_canonical
-from model_converter.huggingface import inventory as hf_inventory, provenance
+from model_converter.huggingface import inventory as hf_inventory, provenance, remote_headers
 from model_converter.ui_helpers import (FORMAT_CHOICES, discover_models, model_folders, files_in_folder,
                                         choice_value, inventory_path, selected_model_source, output_path, hf_output_path, progress_html,
                                         report_summary, status_text, summary)
@@ -83,7 +84,7 @@ def local_source(value, folder):
     else:
         for path in model_data.forge_loading_parameters.get("additional_modules", ()):
             path = Path(path).resolve()
-            if path.suffix == ".safetensors":
+            if path.suffix in (".safetensors", ".bin"):
                 models.append((f"Forge/{path.parent.name}/{path.name}", str(path)))
     return selected_model_source(value, folder, models, script_path, roots=[models_path, *model_roots()])
 
@@ -145,6 +146,15 @@ def build_tab():
                     info="BF16/FP16 cast all floating tensors, including norms and biases, on CPU. Non-floating buffers stay unchanged. These exports use Standard without quantization or layer protections. FP16 overflow fails explicitly.")
                 optimization_mode = gr.Dropdown(choices=[label for label, _ in MODE_CHOICES], value="Standard", label="Optimization",
                     info="Standard: direct conversion. Balanced: scale search. Thorough: learned rounding. GPTQ: activation-calibrated rounding for text encoders.")
+                removal_mode = gr.Dropdown(choices=[label for label, _ in PRESETS], value="Automatic",
+                    label="Component removal", info="Automatic keeps vision and removes supported generation heads, Gemma audio inputs or T5 decoders before conversion in every format. Choose Full model to retain all components.")
+                with gr.Group(visible=False) as custom_removal:
+                    remove_components = gr.CheckboxGroup(choices=list(COMPONENTS), value=[], label="Remove components")
+                    remove_patterns = gr.Textbox(label="Remove tensor patterns", lines=3, placeholder="model.visual.*",
+                        info="One case-sensitive glob per line. Repack uses source names. Other modes use canonical names. Removal overrides protections and can break loading.")
+                savings = gr.Markdown()
+                gr.Markdown("Repack copies retained tensors on CPU, including quantized weights, without layout changes. "
+                            "Use Diagnostic details to preview the excluded tensors and size.")
                 gr.Markdown("Local outputs are saved beside the source. HF outputs use the host's diffusion/text-encoder model folder. "
                             "Sources and existing outputs are never overwritten.")
             with gr.Column(scale=1, min_width=320, elem_id="model_converter_run"):
@@ -224,7 +234,7 @@ def build_tab():
                 protect_model = gr.Checkbox(value=True, label="Model-specific layer protection",
                     info="Use the selected model's combined CTQ, Star and native protection rules.")
                 profile_formats = gr.Checkbox(value=False, label="Use profile format overrides", interactive=False,
-                    info="Allow the profile to use different quantization formats for selected layers. Off uses the format chosen above, unless you set custom rules or a mixed preset.")
+                    info="Allow per-layer formats. For Qwen VLM or Text encoder, supported Qwen3.5 9B and Qwen3-VL 4B sources use Star rules including INT8 ConvRot embeddings and all language blocks.")
                 pruned_protection = gr.Checkbox(value=False, label="Extra protection for pruned models", interactive=False,
                     info="Available only when this profile defines extra rules and model-specific protection is enabled. This does not prune weights.")
                 gr.Markdown("The master switch overrides all layer preservation rules below. "
@@ -275,7 +285,7 @@ def build_tab():
                             layer_rules, save_report]
         for component in (folder, source, hf_repo, hf_revision, hf_component, hf_set, profile,
                           status, result, diagnostics, defaults_status, calibration, calibration_prompts, capture_status,
-                          example_source, calibration_dataset):
+                          example_source, calibration_dataset, removal_mode, remove_components, remove_patterns):
             component.do_not_save_to_config = True
 
         def save_converter_defaults(*values):
@@ -302,7 +312,7 @@ def build_tab():
                    general=True, model=True, formats=False, kind="local", repo="", revision="", component=None,
                    weight_set=None, keep=True, catalog=None, protections=True, rotation_group=256, dynamic_rotation=False,
                    optimization="standard", optimizer="prodigy", speed=False, steps=None, seed=0,
-                   early_stop=True, patience=100, min_gain=.1, activation_file="", command="convert"):
+                   early_stop=True, patience=100, min_gain=.1, activation_file="", removal="auto", components=None, patterns="", command="convert"):
             """Validate a UI request and start its conversion or preview worker."""
             if previous:
                 try:
@@ -355,6 +365,8 @@ def build_tab():
                                             keep_last_blocks=last, preserve_patterns=keep_patterns or "",
                                             layer_rules=overrides or "", pruned_protection=pruned,
                                             protect_general=general, protect_model=model, use_profile_formats=formats,
+                                            removal_mode=choice_value(PRESETS, removal),
+                                            remove_components=tuple(components or ()), remove_patterns=patterns or "",
                                             protect_layers=protections,
                                             convrot_group_size=int(rotation_group), dynamic_convrot=dynamic_rotation,
                                             optimization_mode=optimization, optimization_optimizer=optimizer,
@@ -426,10 +438,15 @@ def build_tab():
                   protect_general, protect_model, profile_formats, source_kind, hf_repo, hf_revision,
                   hf_component, hf_set, hf_keep, hf_catalog, protect_layers, convrot_group_size, dynamic_convrot,
                   optimization_mode, optimization_optimizer, optimization_speed, optimization_steps, optimization_seed,
-                  optimization_early_stop, optimization_patience, optimization_min_gain, calibration]
+                  optimization_early_stop, optimization_patience, optimization_min_gain, calibration,
+                  removal_mode, remove_components, remove_patterns]
         monitor_outputs = [progress, result, diagnostics, report, start, preview, status, poll, prepare_report, report_file]
         for button, command in ((preview, "plan"), (start, "convert")):
-            button.click(lambda *args, cmd=command: launch(*args, command=cmd), inputs, [state, *monitor_outputs],
+            def launch_command(*args, cmd=command):
+                """Start the preview or conversion bound to this button."""
+                return launch(*args, command=cmd)
+
+            button.click(launch_command, inputs, [state, *monitor_outputs],
                          queue=False, show_progress="hidden")
         poll.tick(monitor, state, monitor_outputs, queue=False, show_progress="hidden")
         prepare_report.click(download_report, state, report_file, queue=False, show_progress="hidden")
@@ -460,8 +477,55 @@ def build_tab():
             return gr.update(choices=choices, value=selected_folder), gr.update(choices=files, value=selected_file)
 
         folder.input(select_folder, folder, source, queue=False)
+        header_cache = gr.State({})
+
+        def update_savings(kind, selected_folder, src, mode, components, patterns,
+                           repo="", revision="", component=None, weight_set=None, catalog=None, cache=None):
+            """Compare local or commit-pinned HF tensor spans without loading model weights."""
+            remote = choice_value(SOURCE_CHOICES, kind) == "huggingface"
+            try:
+                if remote:
+                    if not catalog or catalog.get("repo") != repo.strip() or catalog.get("requested_revision") != (revision.strip() or "main"):
+                        return "List repository components to inspect tensor headers."
+                    if component is None or not weight_set:
+                        return "Select a component and weight set for a header-only estimate."
+                    folder_name = "" if component == "." else component
+                    identity = (catalog["repo"], catalog["commit"], folder_name, weight_set)
+                    cached = cache.get("selection") if cache is not None else None
+                    if cached and cached[0] == identity:
+                        tensors = cached[1]
+                    else:
+                        tensors = remote_headers(catalog, folder_name, weight_set)
+                        if cache is not None:
+                            cache["selection"] = (identity, tensors)
+                elif src:
+                    src = local_source(src, selected_folder)
+                    tensors = inspect(src, repack=True)
+                else:
+                    return ""
+                origin = {"repo": repo.strip()} if remote else provenance(src)
+                return savings_table(tensors, choice_value(PRESETS, mode), components or (), patterns or "",
+                                     origin=origin, source=weight_set if remote else src)
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                if remote:
+                    return "HF header estimate unavailable. Check access, shard metadata and HTTP range support. Conversion still validates the downloaded source."
+                return "Component estimate unavailable. Preview the source for details."
+
+        savings_inputs = [source_kind, folder, source, removal_mode, remove_components, remove_patterns,
+                          hf_repo, hf_revision, hf_component, hf_set]
+        gr.on(triggers=[control.change for control in savings_inputs], fn=update_savings,
+              inputs=[*savings_inputs, hf_catalog, header_cache], outputs=savings,
+              trigger_mode="always_last", show_progress="hidden")
+
+        def show_custom_removal(mode):
+            """Expose manual removal controls only for the custom preset."""
+            return gr.update(visible=choice_value(PRESETS, mode) == "custom")
+        removal_mode.change(show_custom_removal, removal_mode, custom_removal, queue=False)
+
         def update_start(fmt):
             """Update the job controls after a start attempt."""
+            if choice_value(FORMAT_CHOICES, fmt) == "repack":
+                return gr.update(value="Repack model")
             return gr.update(value="Save model" if choice_value(FORMAT_CHOICES, fmt) in UNQUANTIZED_FORMATS else "Quantize model")
         format.change(update_start, format, start, queue=False)
         panel.load(update_start, format, start, queue=False)
@@ -595,6 +659,9 @@ def build_tab():
             selected_profile = canonical_ui_profile(selected_profile)
             kind = choice_value(SOURCE_CHOICES, kind)
             fmt = choice_value(FORMAT_CHOICES, fmt)
+            if fmt == "repack":
+                return ("Repack copies source tensor bytes and metadata on CPU. Only component removal applies.",
+                        gr.update(interactive=False), gr.update(interactive=False))
             if fmt in UNQUANTIZED_FORMATS:
                 description = ("Original precision export retains tensor dtypes and values." if fmt == "original" else
                                f"{fmt.upper()} export casts all floating tensors, including protected layers, norms and biases; non-floating buffers retain their dtypes and values. FP16 overflow fails without publishing output.")
@@ -607,7 +674,7 @@ def build_tab():
             try:
                 if selected_profile == "auto":
                     if kind == "huggingface":
-                        return (protection_status + "Automatic policy is resolved from canonical keys after source acquisition. Select a model policy manually to enable its optional rules before downloading.",
+                        return (protection_status + "Automatic policy is resolved from canonical keys after source acquisition. Select a model policy manually to enable optional rules before downloading. For Star Qwen overrides choose Qwen VLM text encoder.",
                                 gr.update(interactive=False), gr.update(interactive=False))
                     if not src:
                         return ("Select a source model to show available profile rules.",
@@ -616,7 +683,11 @@ def build_tab():
                     tensors, _, layout = inspect_canonical(actual, detect=True)
                     origin = provenance(actual) or {}
                     selected_profile = resolve_detected_profile(layout["detected_profile"], fmt, origin.get("repo", ""))
-                    identity = qwen3vl_identity(tensors)
+                    if bonsai_source(tensors, origin.get("repo", ""), actual):
+                        selected_profile = "star:Bonsai Image 4B"
+                    identity = ministral_identity(tensors) or qwen3vl_identity(tensors)
+                    if gemma2_prefix(tensors) is not None:
+                        identity = {"label": gemma2_label(origin, actual)}
                 else:
                     identity = None
                 reference = ReferenceProtection(selected_profile, {})

@@ -4,7 +4,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 
-SHARD = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.safetensors$")
+SHARD = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.(?:safetensors|bin)$")
 
 
 def safe_relative(value):
@@ -32,12 +32,12 @@ def group_files(names):
     for name in names:
         safe_relative(name)
         path = PurePosixPath(name)
-        if name.endswith(".safetensors.index.json"):
-            stem = path.name.removesuffix(".safetensors.index.json")
+        if name.endswith((".safetensors.index.json", ".bin.index.json")):
+            stem = path.name.removesuffix(".index.json").removesuffix(".safetensors")
             groups.setdefault((str(path.parent), stem), {"files": [], "index": None})["index"] = name
-        elif name.endswith(".safetensors"):
+        elif name.endswith((".safetensors", ".bin")) and path.name not in ("training_args.bin", "optimizer.bin", "scheduler.bin"):
             match = SHARD.fullmatch(path.name)
-            stem = match[1] if match else path.stem
+            stem = (match[1] if match else path.stem) + (".bin" if path.suffix == ".bin" else "")
             groups.setdefault((str(path.parent), stem), {"files": [], "index": None})["files"].append(name)
     result = []
     for (folder, stem), group in sorted(groups.items()):
@@ -60,10 +60,11 @@ def indexed_weight_files(group, weight_map):
     if not isinstance(weight_map, dict) or not weight_map:
         raise ValueError("Invalid HF weight_map")
     folder = group["folder"]
+    suffix = ".bin" if group["index"].endswith(".bin.index.json") else ".safetensors"
     indexed = set()
     for name in weight_map.values():
-        if len(safe_relative(name).parts) != 1 or not name.endswith(".safetensors"):
-            raise ValueError("HF index must reference safetensors in its own component directory")
+        if len(safe_relative(name).parts) != 1 or not name.endswith(suffix):
+            raise ValueError("HF index must reference matching weights in its own component directory")
         indexed.add(f"{folder}/{name}" if folder else name)
     if group["files"]:
         selected = group_files(indexed)
@@ -103,7 +104,7 @@ def local_sets(directory, filenames=None, *, references=None):
     directory = Path(directory).resolve(strict=True)
     if filenames is None:
         filenames = (p.name for p in directory.iterdir() if p.is_file())
-    groups = group_files(n for n in filenames if n.endswith((".safetensors", ".safetensors.index.json")))
+    groups = group_files(n for n in filenames if n.endswith((".safetensors", ".safetensors.index.json", ".bin", ".bin.index.json")))
     referenced = references if references is not None else {}
     for group in groups:
         if group["index"]:
@@ -135,11 +136,11 @@ def resolve_local(source):
         if len(groups) != 1:
             raise ValueError("Component directory has multiple or no weight sets; select a logical set/index explicitly")
         source = group_source(source, groups[0])
-    if source.suffix != ".safetensors":
+    if source.suffix not in (".safetensors", ".bin"):
         return source, None
     references = {}
     filenames = None if SHARD.fullmatch(source.name) else (
-        p.name for p in source.parent.glob("*.safetensors.index.json") if p.is_file())
+        p.name for p in source.parent.glob("*" + source.suffix + ".index.json") if p.is_file())
     groups = local_sets(source.parent, filenames, references=references)
     indexes = references.get(Path(source.name), set())
     if len(indexes) > 1:
@@ -148,7 +149,7 @@ def resolve_local(source):
         return source.parent / next(iter(indexes)), None
     match = SHARD.fullmatch(source.name)
     if match:
-        groups = [g for g in groups if g["stem"] == match[1]]
+        groups = [g for g in groups if source.name in g["files"]]
         if len(groups) != 1 or groups[0]["error"]:
             raise ValueError(groups[0]["error"] if groups else "Shard set not found")
         group = groups[0]

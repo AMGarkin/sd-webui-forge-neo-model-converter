@@ -20,9 +20,14 @@ def protection_summary(settings):
     """Describe actual user controls, including an unavailable extra-rule set."""
     if settings.get("applied") is False:
         precision = settings.get("output_precision", "original")
-        return ("original precision; all canonical tensors retained without quantization" if precision == "original" else
+        if precision == "repack":
+            return "Repack on CPU with byte verification"
+        return ("original precision; retained tensors saved without quantization" if precision == "original" else
                 f"{precision.upper()} export; floating tensors use target dtype; non-floating buffers retained; no quantization or layer protections")
-    flag = lambda value: "on" if value else "off"
+    def flag(value):
+        """Format a Boolean setting for console output."""
+        return 'on' if value else 'off'
+
     extra = settings.get("extra", {})
     if not extra.get("available"):
         extra_text = "not available"

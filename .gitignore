@@ -48,3 +48,7 @@ Desktop.ini
 !/docs/COMFY_LAYOUT_LICENSE.md
 !/docs/HF_LAYOUT_SOURCES.md
 !/docs/model-converter.png
+
+# Standalone calibration experiments are outside the extension runtime.
+/model_converter/qwen3_gptq_pilot.py
+/examples/zimage-gptq-prompts.json

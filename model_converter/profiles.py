@@ -71,12 +71,90 @@ def resolve_detected_profile(profile, format, repo=""):
     return profile
 
 
+GEMMA2_LABEL = "Gemma 2 2B"
+GEMMA2_TOKENIZER = "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2"
+
+
+def gemma2_label(origin=None, source=""):
+    """Describe known Gemma sources without inferring instruction tuning from tensor shapes."""
+    repo = (origin or {}).get("repo", "").casefold()
+    if repo in ("google/gemma-2-2b-it", "comfy-org/pixeldit"):
+        return "Gemma 2 2B IT (PiD / PixelDiT)"
+    if repo in ("alpha-vllm/lumina-image-2.0", "google/gemma-2-2b"):
+        return "Gemma 2 2B (Lumina 2)"
+    if re.match(r"gemma[-_]2[-_]2b[-_]it(?:[_.-]|$)", Path(source).name, re.I):
+        return "Gemma 2 2B IT (PiD / PixelDiT)"
+    return GEMMA2_LABEL
+
+
+def gemma2_prefix(tensors):
+    """Recognize standalone Gemma 2 2B base and causal-LM namespaces."""
+    for root in ("", "model."):
+        layers = root + "layers."
+        if (tensors.get(root + "embed_tokens.weight", {}).get("shape") == [256000, 2304]
+                and tensors.get(layers + "0.post_feedforward_layernorm.weight", {}).get("shape") == [2304]
+                and layers + "0.pre_feedforward_layernorm.weight" in tensors
+                and layers + "0.self_attn.q_norm.weight" not in tensors
+                and layers + "26.input_layernorm.weight" not in tensors
+                and all(layers + str(i) + ".self_attn.q_proj.weight" in tensors for i in range(26))
+                and all(k == "spiece_model" or k.startswith((layers, root + "embed_tokens.", root + "norm.",
+                        root + "rotary_emb.", "lm_head.", "model.lm_head.")) for k in tensors)):
+            return root
+    return None
+
+
+def ministral_identity(tensors):
+    """Recognize the 26-layer Ministral 3 3B layout, including packed projections."""
+    for root in ("model.", "language_model.model.", "model.language_model."):
+        layers = root + "layers."
+        if (tensors.get(root + "embed_tokens.weight", {}).get("shape") != [131072, 3072]
+                or tensors.get(layers + "0.post_attention_layernorm.weight", {}).get("shape") != [3072]
+                or layers + "26.post_attention_layernorm.weight" in tensors
+                or layers + "0.self_attn.q_norm.weight" in tensors):
+            continue
+        if not all(layers + str(i) + ".self_attn.q_proj.weight" in tensors for i in range(26)):
+            continue
+        vision = any(k.startswith(("vision_tower.", "model.vision_tower.")) for k in tensors)
+        # A stripped conditioning encoder can have exactly the same keys as the enhancer.
+        role = "multimodal encoder" if vision else "text / Prompt Enhancer"
+        return {"family": "ministral3", "variant": "3B", "vision": vision,
+                "label": "Ministral 3 3B (ERNIE Image " + role + ")"}
+    return None
+
+
+def bonsai_layout(tensors):
+    """Confirm the canonical Klein 4B backbone shared by unpacked Bonsai checkpoints."""
+    return (tensors.get("img_in.weight", {}).get("shape") == [3072, 128]
+            and tensors.get("txt_in.weight", {}).get("shape") == [3072, 7680]
+            and "double_blocks.5.img_attn.qkv.weight" not in tensors
+            and "single_blocks.20.linear1.weight" not in tensors
+            and all(f"double_blocks.{i}.{part}.weight" in tensors for i in range(5)
+                    for part in ("img_attn.qkv", "img_attn.proj", "txt_attn.qkv", "txt_attn.proj",
+                                 "img_mlp.0", "img_mlp.2", "txt_mlp.0", "txt_mlp.2"))
+            and all(f"single_blocks.{i}.linear{j}.weight" in tensors for i in range(20) for j in (1, 2)))
+
+
+def bonsai_source(tensors, repo="", source=""):
+    """Require source evidence because ordinary Klein 4B shares the same tensor layout."""
+    path = Path(source)
+    names = [repo.split("/")[-1]] if repo else [path.name, path.parent.name]
+    if not repo and path.parent.name == "transformer":
+        names.append(path.parent.parent.name)
+    return any(re.search(r"(?i)(?:^|[_. -])bonsai(?:[_. -]|$)", name) for name in names) and bonsai_layout(tensors)
+
+
 def detect_profile(tensors, format=None, *, config=None, repo=""):
     """Select a conversion policy from the available model evidence."""
+    if repo and bonsai_source(tensors, repo):
+        return "star:Bonsai Image 4B"
     profile = (engine_profiles.MING if engine_profiles.matches(engine_profiles.MING, tensors)
                else detect_native_profile(tensors))
     if profile is None:
         profile = detect_diffusion_profile(tensors)
+    if profile is None and gemma2_prefix(tensors) is not None:
+        return "star:Text-Encoder"
+    if profile is None and ministral_identity(tensors):
+        return "ctq:mistral"
     if profile is None:
         profile = "ctq:qwen_vlm" if qwen3vl_identity(tensors) else detect_text_profile(tensors.keys(), config or {})
     return resolve_detected_profile(profile or "universal", format, repo)

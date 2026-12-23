@@ -2,6 +2,8 @@
 
 An experimental extension for [Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)
 that converts diffusion models and text encoders into smaller `.safetensors` files.
+Local and Hugging Face inputs include PyTorch ZIP `.bin` weights. Indexed HF
+PyTorch models download only the shards required by component removal.
 Use local models or download a selected component from Hugging Face. Source models
 and existing outputs are never overwritten.
 
@@ -10,6 +12,12 @@ W3A8, W4A8, W5A8, W6A8, NVFP4 and MXFP8**. Three optimization modes let you
 choose how much time to spend on conversion. Original-precision export can also
 assemble shards without quantization or dtype casting. **BF16 / FP16** export
 converts floating tensors to the chosen dtype, including FP32 sources from Hugging Face.
+
+**Repack** copies existing weights, including packed weights, without changing their bytes.
+Use [Component removal](docs/USER_GUIDE.md#component-removal-and-repack) during repacking
+or conversion to omit unused parts of a model. The local and Hugging Face header comparison shows potential component savings from actual tensor sizes.
+Automatic selection in all output formats preserves vision inputs and removes supported generation or audio
+components for prompt encoding. Choose Full model to retain every tensor.
 
 Quantized outputs use the `comfy_quant` storage format understood by Forge Neo and ComfyUI.
 Compatibility depends on the model, component loader and installed libraries;
@@ -23,12 +31,7 @@ do not guarantee faster generation or unchanged image quality.
 The easiest way is to install directly from Forge Neo:
 
 1. Open **Extensions → Install from URL**.
-2. Enter this repository URL:
-
-   ```text
-   https://github.com/AMGarkin/sd-webui-forge-neo-model-converter
-   ```
-
+2. Copy the HTTPS address from **Code → HTTPS** on this repository's GitHub page and paste it into Forge Neo.
 3. Click **Install** and wait for installation to finish.
 4. Restart Forge Neo and open the **Model Converter** tab.
 
@@ -36,7 +39,7 @@ Alternatively, close Forge Neo and clone the repository from a terminal in its
 installation folder:
 
 ```sh
-git clone https://github.com/AMGarkin/sd-webui-forge-neo-model-converter.git extensions/sd-webui-forge-neo-model-converter
+git clone "<repository HTTPS URL>" extensions/sd-webui-forge-neo-model-converter
 ```
 
 You can also download this repository as a ZIP, extract it, and place the folder
@@ -46,7 +49,7 @@ must contain `scripts`, `model_converter` and this README. Start Forge Neo after
 The extension uses Forge Neo's existing Python, Torch, safetensors and
 comfy-kitchen packages. It does not install or upgrade them. No separate ComfyUI
 installation is required. See the [user guide](docs/USER_GUIDE.md#requirements)
-for the tested environment and compatibility limits.
+for the tested software versions and compatibility limits.
 
 ### Optional: Prodigy
 

@@ -19,7 +19,7 @@ FORMAT_CHOICES = [("FP8 e4m3fn", "float8_e4m3fn"), ("FP8 e5m2", "float8_e5m2"),
                   ("W5A8 ConvRot", "w5a8_int8"), ("W6A8 ConvRot", "w6a8_int8"),
                   ("INT4 ConvRot (W4A4)", "convrot_w4a4"), ("MXFP8", "mxfp8"), ("NVFP4", "nvfp4"),
                   ("BF16 (dtype conversion)", "bf16"), ("FP16 (dtype conversion)", "fp16"),
-                  ("Original precision (no quantization)", "original")]
+                  ("Original precision (no quantization)", "original"), ("Repack", "repack")]
 
 
 def choice_value(choices, value):
@@ -37,7 +37,7 @@ def discover_models(roots):
         for directory, dirs, files in os.walk(root):
             dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.casefold() not in excluded
                              and (Path(directory) / d).resolve().is_relative_to(root))
-            files = [name for name in files if name.endswith((".safetensors", ".safetensors.index.json"))
+            files = [name for name in files if name.endswith((".safetensors", ".safetensors.index.json", ".bin", ".bin.index.json"))
                      and (Path(directory) / name).resolve().is_relative_to(root)]
             for group in local_sets(directory, files):
                 path = group_source(directory, group)
@@ -47,7 +47,11 @@ def discover_models(roots):
                 prefix = (f"HF {origin['repo']}@{origin['commit'][:12]}/{origin['component'] or 'root'}"
                           if origin else f"{root.name}/{Path(directory).relative_to(root).as_posix()}")
                 choices[str(path.resolve())] = f"{prefix}/{label}"
-    return sorted(((label, path) for path, label in choices.items()), key=lambda item: (item[0].lower(), item[1]))
+    def model_key(item):
+        """Order model choices by label and use the path to break ties."""
+        return (item[0].lower(), item[1])
+
+    return sorted(((label, path) for path, label in choices.items()), key=model_key)
 
 
 def model_folders(models):
@@ -61,8 +65,12 @@ def model_folders(models):
     counts = {}
     for label in folders.values():
         counts[label] = counts.get(label, 0) + 1
+    def label_key(item):
+        """Sort folder choices by label without regard to case."""
+        return item[0].casefold()
+
     return sorted(((label if counts[label] == 1 else f"{label} ({path})", path)
-                   for path, label in folders.items()), key=lambda item: item[0].casefold())
+                   for path, label in folders.items()), key=label_key)
 
 
 def inventory_path(value, choices, base_dir=None):
@@ -83,8 +91,12 @@ def files_in_folder(models, folder):
     if not folder:
         return []
     folder = Path(folder)
+    def label_key(item):
+        """Sort file choices by label without regard to case."""
+        return item[0].casefold()
+
     return sorted({(Path(label).name, str(Path(path).resolve())) for label, path in models
-                   if Path(path).resolve().parent == folder}, key=lambda item: item[0].casefold())
+                   if Path(path).resolve().parent == folder}, key=label_key)
 
 
 def selected_model_source(value, folder, models, host_root, *, roots=()):
@@ -109,7 +121,7 @@ def selected_model_source(value, folder, models, host_root, *, roots=()):
             if entry is None or not entry.resolve().is_relative_to(root):
                 raise ValueError("Model path is missing or leaves its configured directory.")
             current = entry.resolve()
-        if current.is_dir() or (current.name.endswith((".safetensors", ".safetensors.index.json")) and current.is_file()):
+        if current.is_dir() or (current.name.endswith((".safetensors", ".safetensors.index.json", ".bin", ".bin.index.json")) and current.is_file()):
             return str(current)
     raise ValueError("Choose a model under Forge's models folder or a configured model directory.")
 
@@ -135,7 +147,7 @@ def _output_path(source, format, override, save_report, base_dir, replace_precis
             source = directory / source.name
         else:
             return resolve_output(value, source, base_dir)
-    stem = source.name.removesuffix(".safetensors.index.json").removesuffix(".safetensors")
+    stem = source.name.removesuffix(".index.json").removesuffix(".safetensors").removesuffix(".bin")
     if SHARD.fullmatch(source.name):
         stem = SHARD.fullmatch(source.name)[1]
     # Replace only a trailing precision token, keeping model names and directories intact.
@@ -155,9 +167,14 @@ def hf_output_path(origin, format, models_root, override="", save_report=False, 
     """Repository-derived names and host routes, with explicit overrides preserved."""
     component = origin.get("component", "")
     leaf = component.rsplit("/", 1)[-1]
-    category = "text_encoder" if re.fullmatch(r"text_encoder(?:_\d+)?", leaf) else "Stable-diffusion"
+    category = "text_encoder" if re.fullmatch(r"text_encoders?(?:_\d+)?", leaf, re.I) else "Stable-diffusion"
+    if not component and re.match(r"(?i)^(?:(?:um)?t5[-_]|gemma-2-2b(?:$|-))", origin["repo"].split("/")[-1]):
+        category = "text_encoder"
     directory = Path((roots or {}).get(category) or Path(models_root) / category).resolve()
-    sanitize = lambda value: re.sub(r"[^A-Za-z0-9_.-]+", "_", value).strip("._") or "component"
+    def sanitize(value):
+        """Convert a repository or component name into a safe filename segment."""
+        return re.sub('[^A-Za-z0-9_.-]+', '_', value).strip('._') or 'component'
+
     stem = sanitize(origin["repo"].rsplit("/", 1)[-1]) + ("_" + sanitize(component) if component else "")
     source = directory / f"{stem}.safetensors"
     return _output_path(source, format, override, save_report, base_dir, replace_precision=False)
@@ -249,6 +266,12 @@ def report_summary(report):
     for key in ("policy_selection", "format_counts", "estimated_payload_bytes"):
         if key in plan:
             preview[key] = plan[key]
+    if plan.get("repack_comparison"):
+        preview["repack_comparison"] = plan["repack_comparison"]
+    if plan.get("removal"):
+        removal = plan["removal"]
+        preview["removal"] = {key: removal[key] for key in ("count", "components", "payload_bytes")}
+        preview["removal"]["sample"] = removal["names"][:12]
     layers = plan.get("layers", [])
     if layers:
         preview["layer_count"] = len(layers)
@@ -268,11 +291,16 @@ def summary(snapshot):
             source = report["source_preflight"]
             message = (f"HF metadata preview: {source['repo']} at {source['commit'][:12]}, {source['component'] or 'root'}. "
                        f"Missing source: {source['missing_bytes'] / 1024**3:.2f} GiB. No weights downloaded; architecture checks run after acquisition.")
+            if source.get("skipped_shards"):
+                message += (f" Skipping {len(source['skipped_shards'])} shards "
+                            f"({source['skipped_bytes'] / 1024**3:.2f} GiB).")
         elif report.get("status") == "completed":
             counts = report["counts"]
             activity = (f"{counts['preserve']} tensors saved in original precision; no quantization. "
                         if report['plan']['request']['format'] == 'original' else
                         f"{counts['quantize']} weights converted; {counts['preserve']} tensors preserved. ")
+            if report["plan"]["request"]["format"] == "repack":
+                activity = f"{counts['preserve']} tensors repacked and verified byte for byte. "
             if report['plan']['request']['format'] in PRECISION_DTYPES:
                 activity = (f"{counts['cast']} tensors cast to {report['plan']['request']['format'].upper()}; "
                             f"{counts['preserve']} tensors already in target dtype or non-floating retained; no quantization. ")
@@ -284,13 +312,19 @@ def summary(snapshot):
             selected = sum(e["action"] == "quantize" for e in report.get("layers", []))
             message = (f"Preview ready: {selected} weights to convert; {len(report.get('layers', [])) - selected} tensors preserved. "
                        f"Device: {report.get('request', {}).get('device', 'unknown').upper()}. Nothing has been written.")
-            if report.get('request', {}).get('format') == 'original':
+            if report.get("request", {}).get("format") == "repack":
+                message = f"Preview ready: {len(report['layers'])} tensors to repack without quantization. Nothing has been written."
+            elif report.get('request', {}).get('format') == 'original':
                 message = f"Preview ready: {len(report.get('layers', []))} tensors to save in original precision. No quantization. Nothing has been written."
             elif report.get('request', {}).get('format') in PRECISION_DTYPES:
                 cast = sum(e['action'] == 'cast' for e in report.get('layers', []))
                 message = (f"Preview ready: {cast} tensors to cast to {report['request']['format'].upper()}; "
                            f"{len(report.get('layers', [])) - cast} tensors retained. No quantization. Nothing has been written.")
     conversion_plan = report.get("plan", report)
+    if (removal := conversion_plan.get("removal")) and removal["count"]:
+        groups = ", ".join(removal["components"] + (["custom patterns"] if removal["patterns"] else []))
+        message += (f"\nExcluded: {removal['count']} tensors ({groups}), {removal['payload_bytes']:,} bytes "
+                    f"before conversion. Estimated output payload: {conversion_plan['estimated_payload_bytes'] / 1024**3:.3f} GiB.")
     optimization = optimization_summary(conversion_plan.get("optimization_selection", {}))
     if optimization:
         message += "\n" + optimization

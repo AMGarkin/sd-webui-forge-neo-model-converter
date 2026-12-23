@@ -6,6 +6,7 @@ docs/COMFY_LAYOUT_NOTICE.md. No host modules are imported at runtime.
 
 import json
 import math
+from operator import itemgetter
 from pathlib import Path
 import re
 
@@ -73,6 +74,14 @@ class CanonicalReader:
         """Materialize a canonical tensor or a contiguous slice of its rows."""
         import torch
         e = self.entry
+        if e.get("sentencepiece"):
+            from hashlib import sha256
+            from .profiles import GEMMA2_TOKENIZER
+            with open(e["file"], "rb") as stream:
+                raw = bytearray(stream.read(4241004))
+            if sha256(raw).hexdigest() != GEMMA2_TOKENIZER:
+                raise ValueError("Unexpected Gemma 2 tokenizer.model checksum")
+            return torch.frombuffer(raw, dtype=torch.uint8)[start:stop]
         if "constant" in e:
             value = torch.tensor(e["constant"], dtype=torch.float32).reshape(e["shape"])
             return value if start is None else value[start:stop]
@@ -202,7 +211,7 @@ def _mapped(tensors, mapping):
     output = {}
     for target, chunks in destinations.items():
         cursor, parts = 0, []
-        for position, values in sorted(chunks, key=lambda x: x[0]):
+        for position, values in sorted(chunks, key=itemgetter(0)):
             if position != cursor:
                 raise ValueError(f"Missing/overlapping fused tensor pieces: {target}")
             parts.extend(values)
@@ -285,6 +294,10 @@ def _wan_map(tensors):
              "condition_embedder.image_embedder.ff.net.2": "img_emb.proj.3",
              "condition_embedder.image_embedder.norm2": "img_emb.proj.4",
              "proj_out": "head.head", "scale_shift_table": "head.modulation"}
+    def swap_norm(m):
+        """Exchange cross-attention and MLP normalization indices."""
+        return m[1] + 'norm' + str(5 - int(m[2])) + '.'
+
     for name in tensors:
         target = None
         for src, dst in roots.items():
@@ -302,7 +315,7 @@ def _wan_map(tensors):
                              (".scale_shift_table", ".modulation")):
                 target = target.replace(src, dst)
             # Only the block's cross-attention and MLP norms are interchanged.
-            target = re.sub(r"^(blocks\.\d+\.)norm([23])\.", lambda m: m[1] + "norm" + str(5 - int(m[2])) + ".", target)
+            target = re.sub(r"^(blocks\.\d+\.)norm([23])\.", swap_norm, target)
             if not re.match(r"blocks\.\d+\.(self_attn|cross_attn|ffn|norm[123]|modulation)(\.|$)", target):
                 target = None
         if target:
@@ -319,6 +332,13 @@ def canonicalize(tensors, config):
     cls = config.get("_class_name", "")
     if any(re.search(r"\.(?:lora_[AB]|lora_down|lora_up)\.", name, re.IGNORECASE) for name in tensors):
         raise ValueError("LoRA/adapter tensors are not standalone model components; merging adapters is outside this converter's scope")
+    from .profiles import gemma2_prefix
+    prefix = gemma2_prefix(tensors)
+    if prefix is not None:
+        if not prefix:
+            tensors = {(k if k == "spiece_model" or k.startswith(("lm_head.", "model.lm_head.")) else "model." + k):
+                       {**v, "source_name": k} for k, v in tensors.items()}
+        return tensors, {"adapter": "gemma2-2b", "status": "Gemma 2 2B with model-prefixed language weights"}
     family = None
     from . import extended_layouts
     if config.get("model_type") == "yue2" and "model.layers.0.nar_self_attn.q_proj.weight" in tensors:
@@ -330,7 +350,7 @@ def canonicalize(tensors, config):
     if engine_profiles.matches(engine_profiles.MING, tensors):
         return tensors, {"adapter": "ming-image", "status": "canonical Ming-Image transformer; full-model loading is unverified"}
     for profile in engine_profiles.PROFILES:
-        if engine_profiles.matches(profile, tensors):
+        if profile != engine_profiles.FLASH and engine_profiles.matches(profile, tensors):
             return tensors, {"adapter": profile + "-identity", "status": "audited component tensor namespace; full-model loading is unverified"}
     if "pixel.s_embedder.proj.weight" in tensors and "depth_reducer.weight" in tensors:
         raise ValueError("Original Iris 3B Depth requires a reducer conversion. Use the Forge-compatible nynxz/iris-3b depth BF16 checkpoint.")
@@ -346,6 +366,11 @@ def canonicalize(tensors, config):
         "krea2": ("first.weight", "txtfusion.projector.weight", "blocks.0.attn.wq.weight"),
         "ltx2": ("patchify_proj.weight", "audio_patchify_proj.weight", "transformer_blocks.0.attn1.to_q.weight"),
     }
+    if engine_profiles.matches(engine_profiles.FLASH, tensors):
+        return tensors, {"adapter": engine_profiles.FLASH, "status": "47-block baked Flash layout",
+                         "warnings": ["Requires a Flash-aware loader with fused QKV, variable block widths and bridge support. Standard ImageSR detection alone is insufficient."]}
+    if "bridge_bias" in tensors and "visual_transformer_blocks.0.visual_modulation_table" in tensors:
+        raise ValueError("Incomplete or unsupported Kandinsky ImageSR Flash layout")
     if is_kandinsky_imagesr(tensors):
         return tensors, {"adapter": "kandinsky-imagesr-identity", "status": "canonical baked ImageSR layout",
                          "warnings": ["Kandinsky ImageSR 2.0 requires a ComfyUI loader with native ImageSR support. The audited Forge Neo has no ImageSR detector."]}
@@ -523,6 +548,20 @@ def inspect_canonical(source, *, detect=False, allow_gptq=False, identities=None
             raise ValueError("Conflicting embedded Hugging Face configuration")
         return tensors, {**metadata, key: encoded}, layout
     tensors, layout = canonicalize(tensors, config)
+    if layout["adapter"] == "gemma2-2b" and "spiece_model" not in tensors:
+        from .io import file_identity
+        from .sources import resolve_local
+        directory = resolve_local(source)[0].parent
+        tokenizer = directory / "tokenizer.model"
+        if not tokenizer.exists() and directory.name == "text_encoder":
+            tokenizer = directory.parent / "tokenizer" / "tokenizer.model"
+        if tokenizer.is_file():
+            if tokenizer.is_symlink() or tokenizer.parent.is_symlink() or tokenizer.stat().st_size != 4241003:
+                raise ValueError("Expected the matching Gemma 2 SentencePiece tokenizer.model")
+            if identities is not None:
+                identities[str(tokenizer)] = file_identity(tokenizer.stat())
+            tensors["spiece_model"] = {"sentencepiece": True, "file": str(tokenizer), "shape": [4241003],
+                                       "data_offsets": [0, 4241003], "dtype": "U8"}
     if config.get("_class_name") == "LTX2VideoTransformer3DModel" and not any(n.startswith("video_embeddings_connector.") for n in tensors):
         from .sources import ltx_connector_source
         from .extended_layouts import ltx_connectors
@@ -580,5 +619,7 @@ def inspect_canonical(source, *, detect=False, allow_gptq=False, identities=None
         layout["embedded_target_config"]=target_config
     if detect:
         from .profiles import detect_profile
-        layout["detected_profile"] = detect_profile(tensors, config=config)
+        from .profiles import bonsai_source
+        layout["detected_profile"] = ("star:Bonsai Image 4B" if bonsai_source(tensors, source=source)
+                                      else detect_profile(tensors, config=config))
     return tensors, metadata, layout

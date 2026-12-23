@@ -1,5 +1,6 @@
 """Deterministic plans and strict conversion without host imports."""
 
+from . import noop
 from dataclasses import asdict, dataclass
 from collections import Counter
 import json
@@ -13,12 +14,13 @@ import errno
 
 from .backend import (FORMATS, capabilities, quantize_tiled, quantize_nvfp4_tiled,
                       NVFP4_TILE_ELEMENTS, STANDARD_TILE_ELEMENTS, versions)
-from .io import file_identity, read_header, StreamWriter, TensorReader, SIZES
+from .removal import filter_components, savings_analysis
+from .io import inspect, file_identity, read_header, StreamWriter, TensorReader, SIZES
 from .formats import PRECISION_DTYPES, UNQUANTIZED_FORMATS
 from . import compact
 from .layouts import inspect_canonical, CanonicalReader, input_files
 from .profile_detection import IDEOGRAM_46_SIGNATURE, IDEOGRAM_FINAL_PROBE, KANDINSKY_FF_PROBE
-from .profiles import select_profile, resolve_detected_profile, universal_selection, dimension_anchor, qwen3vl_identity, PROFILES
+from .profiles import select_profile, resolve_detected_profile, universal_selection, dimension_anchor, qwen3vl_identity, ministral_identity, PROFILES
 from .policies import PrecisionPolicy
 from .references import ReferenceProtection
 from .profile_registry import profile_label
@@ -67,6 +69,9 @@ class Request:
     optimization_patience: int = 100
     optimization_min_delta: float = .001
     calibration: str = ""
+    removal_mode: str = "auto"
+    remove_components: tuple = ()
+    remove_patterns: str = ""
 
     def __post_init__(self):
         """Normalize request fields and validate conversion settings."""
@@ -90,7 +95,7 @@ class Request:
             raise ValueError("HF requires an application-owned cache directory")
 
 
-def plan(request, probe=True, emit=lambda e: None, cancelled=lambda: None):
+def plan(request, probe=True, emit=noop, cancelled=noop):
     """Build a conversion plan for a local or remote source."""
     cancelled()
     if request.source_kind == "huggingface":
@@ -114,8 +119,13 @@ def _plan_local(request, probe=True, identities=None):
     request.device = "cpu" if unquantized else resolve_device(request.device)
     if request.format not in (*FORMATS, *UNQUANTIZED_FORMATS):
         raise ValueError("Unsupported format; no silent fallback is permitted")
-    tensors, source_metadata, source_layout = inspect_canonical(
-        request.source, detect=request.profile == "auto", allow_gptq=request.format == "original", identities=identities)
+    if request.format == "repack":
+        tensors, source_metadata = inspect(request.source, with_metadata=True, repack=True, identities=identities)
+        source_layout = {"adapter": "repack", "status": "Raw tensor copy without layout adaptation"}
+        request.profile = "universal"
+    else:
+        tensors, source_metadata, source_layout = inspect_canonical(
+            request.source, detect=request.profile == "auto", allow_gptq=request.format == "original", identities=identities)
     output = Path(request.output).resolve()
     if output.suffix != ".safetensors" or not output.parent.is_dir():
         raise ValueError("Output requires an existing directory and .safetensors suffix")
@@ -123,11 +133,14 @@ def _plan_local(request, probe=True, identities=None):
         raise FileExistsError("Output already exists or aliases a source")
     if request.save_report and Path(str(output) + ".report.json").exists():
         raise FileExistsError("Output report already exists")
+    from .huggingface import provenance
+    origin = request.source_provenance or provenance(request.source) or {}
     if source_layout["adapter"] == "gptq-identity":
         request.profile = "universal"
     elif request.profile == "auto":
-        from .huggingface import provenance
-        origin = request.source_provenance or provenance(request.source) or {}
+        from .profiles import bonsai_source
+        if bonsai_source(tensors, origin.get("repo", ""), request.source):
+            source_layout["detected_profile"] = "star:Bonsai Image 4B"
         request.profile = resolve_detected_profile(source_layout["detected_profile"], request.format, origin.get("repo", ""))
     for field in ("pruned_protection", "protect_general", "protect_model", "use_profile_formats", "protect_layers"):
         if type(getattr(request, field)) is not bool:
@@ -143,12 +156,26 @@ def _plan_local(request, probe=True, identities=None):
     native = request.profile in PROFILES or request.profile == compact.PROFILE
     if native:
         select_profile(tensors, request.profile)  # Signature validation, not a projection allowlist.
+    ministral = ministral_identity(tensors)
+    comparison = None
+    if request.format == "repack":
+        comparison = savings_analysis(tensors, request.removal_mode, request.remove_components, request.remove_patterns,
+                                      origin=origin, source=request.source)
+    tensors, removal = filter_components(request, tensors)
+    if any(spec.get("unavailable") for spec in tensors.values()):
+        raise ValueError("Selected weights require omitted shards. Reopen the Hugging Face source to download them.")
     references = ReferenceProtection(request.profile, tensors, request.pruned_protection,
                                      request.protect_model, request.use_profile_formats)
     if references.compact and request.use_profile_formats and (request.convrot_group_size != 256 or request.dynamic_convrot):
         raise ValueError("MiniMax Compact requires fixed ConvRot group 256; disable Dynamic and select 256")
     catalog = references.star
     entries, estimate, precision = _plan_layers(request, tensors, references, native)
+    if request.format == "repack":
+        def payload_order(e):
+            """Sort raw copies by source file and ascending byte offset."""
+            return (e['file'], e['data_offsets'][0])
+
+        entries.sort(key=payload_order)
     extra = {"requested": request.pruned_protection, "available": references.extra_available,
              "enabled": references.extra_enabled, "additional_preserved_weights": 0}
     if references.extra_enabled:
@@ -187,9 +214,12 @@ def _plan_local(request, probe=True, identities=None):
                 width = max(256, group)
                 sample = torch.linspace(-1, 1, 8 * width).reshape(8, width)
                 try:
-                    read_rows = lambda start, stop: sample[start:stop]
+                    def sample_rows(start, stop):
+                        """Return a row range from the capability probe matrix."""
+                        return sample[start:stop]
+
                     options = {**optimization, "steps": 1, "early_stop": False}
-                    quantize_optimized(read_rows, sample.shape, "probe.weight", fmt, request.device, options,
+                    quantize_optimized(sample_rows, sample.shape, "probe.weight", fmt, request.device, options,
                                        group=group, group_scale_dtype=group_scale_dtypes.get(fmt, "F32"),
                                        calibration=sample if request.optimization_mode == "gptq" else None)
                 except Exception as error:
@@ -198,7 +228,7 @@ def _plan_local(request, probe=True, identities=None):
                 "steps": 1 if request.optimization_mode == "thorough" else 0}
     engines = {format: export_engine(format) for format in format_counts}
     policy_notes = precision.notes()
-    if requested_profile == "auto" and request.profile == "universal":
+    if requested_profile == "auto" and request.profile == "universal" and request.format != "repack":
         policy_notes.insert(0, "No known standalone model profile matched; using Universal selection.")
     policy_notes.extend(references.notes(tensors))
     policy_warnings = precision.notes() + references.warnings(tensors)
@@ -231,7 +261,9 @@ def _plan_local(request, probe=True, identities=None):
                                else "this profile defines no extra protection rules."))
     if request.pruned_protection and catalog is None:
         policy_notes.append("Extra pruned-model protection requires a matching Star recipe; the selected policy has none.")
-    loader_notes = []
+    loader_notes = list(removal["warnings"]) if removal else []
+    if request.format == "repack" and removal and removal["count"] and source_metadata:
+        loader_notes.append("Repack preserves file metadata verbatim. Embedded configuration may reference omitted components.")
     loader_notes.extend(source_layout.get("warnings", []))
     if source_layout["adapter"] in ("universal-identity", "transformers-identity"):
         loader_notes.append(source_layout["status"])
@@ -241,11 +273,24 @@ def _plan_local(request, probe=True, identities=None):
                             "CLIP-L loaders reject packed NVFP4 weights.")
     if not unquantized and "encoder.feature_extractor.mel_mean" in tensors and "decoder.layernorm_embedding.weight" in tensors:
         loader_notes.append("SheetSage2: the inspected ComfyUI audio-encoder loader uses ordinary manual_cast operations and does not consume comfy_quant. This export needs a quantization-aware loader; audio inference is not validated.")
-    identity = qwen3vl_identity(tensors)
+    if ministral and "tekken_model" not in tensors:
+        loader_notes.append("Ministral 3 3B has no embedded Tekken tokenizer. For ComfyUI use the Comfy-Org ERNIE-Image text_encoders variant. Repack preserves source names and cannot add a missing tokenizer.")
+    from .profiles import gemma2_label, gemma2_prefix
+    gemma = gemma2_prefix(tensors)
+    if gemma == "":
+        loader_notes.append("Repack preserves bare Gemma keys. Use Original precision for the model. prefix required by Forge Neo and ComfyUI.")
+    if gemma is not None and "spiece_model" not in tensors:
+        loader_notes.append("ComfyUI Lumina and PixelDiT require spiece_model. Convert with tokenizer.model beside the weights or in the sibling tokenizer folder.")
+    identity = ministral or qwen3vl_identity(tensors)
+    if gemma is not None:
+        identity = {"label": gemma2_label(origin, request.source)}
     label = profile_label(request.profile)
-    if identity:
+    if request.format == "repack":
+        label = "Repack (byte-for-byte tensor copy)"
+    if identity and (request.format != "repack" or gemma is not None):
         label = identity["label"] + " · " + label
-    return {"request": asdict(request), "layers": entries, "capabilities": availability,
+    return {"request": asdict(request), "layers": entries, "removal": removal, "capabilities": availability,
+            "repack_comparison": comparison,
             "source_metadata": source_metadata, "source_layout": source_layout,
             "device_selection": {"requested": requested_device, "resolved": request.device},
             "policy_selection": {"requested": requested_profile, "resolved": request.profile, "label": label},
@@ -299,15 +344,15 @@ def _plan_layers(request, tensors, references, native):
             entries.append({"name": name, **spec, "action": "cast" if cast else "preserve",
                             "format": request.format if cast else None, "output_dtype": dtype,
                             "reason": f"Convert floating tensor to {request.format.upper()}" if cast else
-                                      "Canonical export without quantization; source dtype retained", "protections": []})
+                                      ("Raw tensor copy" if request.format == "repack" else "Canonical export without quantization; source dtype retained"), "protections": []})
             continue
         layer_format = request.format
         group_size = None
+        embedding = bool(references.qwen and name == "model.language_model.embed_tokens.weight")
         selected, reason = universal_selection(name, spec, "float8_e4m3fn",
                                                 minimum_dimension=(8 if native else 64) if request.protect_layers else 1,
-                                                protect_general=request.protect_general and not (
-                                                    request.protect_model and references.star and references.star.internal_output(name)),
-                                                protect_lookup=request.protect_layers)
+                                                protect_general=request.protect_general and not references.internal_projection(name),
+                                                protect_lookup=request.protect_layers and not embedding)
         protections = references.protection(name)
         if protections:
             selected, reason = False, protections[0]
@@ -327,8 +372,12 @@ def _plan_layers(request, tensors, references, native):
                 selected = False
                 precision.block_assignment()
                 reason = protections[0]
+        if selected and embedding and layer_format != "int8_convrot":
+            raise ValueError("Qwen embedding overrides require INT8 ConvRot or explicit preservation")
         if selected and layer_format in ROTATED_FORMATS:
             group_size = resolve_convrot_group(shape[1], request.convrot_group_size, request.dynamic_convrot) if layer_format in ADJUSTABLE_ROTATED_FORMATS else resolve_convrot_group(shape[1])
+            if references.qwen and layer_format == "int8_convrot" and (embedding or name == "lm_head.weight" or name.startswith("model.visual.")):
+                group_size = next((g for g in (256, 64, 16) if shape[1] % g == 0), None)
             group_label = (f"dynamic minimum {request.convrot_group_size} (maximum 1024)" if request.dynamic_convrot
                            else str(request.convrot_group_size)) if layer_format in ADJUSTABLE_ROTATED_FORMATS else "256"
         if selected and request.protect_layers and (dimension_anchor(name) or name in row_anchors):
@@ -387,7 +436,7 @@ def row_intervals(shape):
         yield start, min(start + rows, shape[0])
 
 
-def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambda event: None):
+def validate_output(path, conversion_plan, *, cancelled=noop, emit=noop):
     """Verify checkpoint metadata, storage shapes, and scale payloads before publication."""
     import torch
     from safetensors import safe_open
@@ -419,6 +468,9 @@ def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambd
             if entry["action"] in ("preserve", "cast"):
                 if header[name]["shape"] != shape or header[name]["dtype"] != entry.get("output_dtype", entry["dtype"]):
                     raise ValueError(f"Exported tensor changed structure: {name}")
+                if conversion_plan["request"]["format"] == "repack":
+                    if reader.payload_digest(name, cancelled) != entry["sha256"]:
+                        raise ValueError(f"Repack payload mismatch: {name}")
                 if entry["action"] == "cast" and any(not torch.isfinite(value).all() for value in tiles(name, shape)):
                     raise ValueError(f"Non-finite output tensor: {name}")
                 continue
@@ -455,7 +507,7 @@ def validate_output(path, conversion_plan, *, cancelled=lambda: None, emit=lambd
         raise ValueError("Unexpected or missing output tensors")
 
 
-def convert(request, emit=lambda event: None, cancelled=lambda: None, work_dir=None):
+def convert(request, emit=noop, cancelled=noop, work_dir=None):
     """Convert the requested source and publish the validated checkpoint atomically."""
     from .huggingface import Acquisition, local_lease
     if not request.allow_experimental:
@@ -492,7 +544,7 @@ def convert(request, emit=lambda event: None, cancelled=lambda: None, work_dir=N
         return _convert_local(request, emit, cancelled, work_dir)
 
 
-def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, work_dir=None, defer_report=False):
+def _convert_local(request, emit=noop, cancelled=noop, work_dir=None, defer_report=False):
     """Run a local conversion from canonical rows through validated publication."""
     import torch
     if not request.allow_experimental:
@@ -570,38 +622,48 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                 mse = None
                 layer_format = entry["format"]
                 optimization_report = None
+                def read_rows(start, stop):
+                    """Read a bounded row range from the current canonical tensor."""
+                    return reader.get_tensor(entry['name'], start, stop)
+
                 if entry["action"] == "quantize" and request.optimization_mode != "standard":
                     stage = "quantize"
-                    read_rows = lambda start, stop: reader.get_tensor(entry["name"], start, stop)
                     samples = None
                     if request.optimization_mode == "gptq":
                         check_calibration()
                         checkpoint("Read captured GPTQ activations")
                         with TensorReader(calibration_path, activation_specs) as activation_reader:
                             samples = activation_reader.get_tensor(entry["name"])
+                    def report_optimization(event):
+                        """Forward optimizer metrics through the worker event stream."""
+                        return emit({**event, 'event': 'optimization'})
+
                     result, mse, optimization_report = quantize_optimized(
                         read_rows, entry["shape"], entry["name"], layer_format, request.device,
                         conversion_plan["optimization_selection"], checkpoint,
                         group=entry.get("convrot_group_size") or 256, progress=optimization_progress,
                         group_scale_dtype=entry.get("group_scale_dtype") or "F32",
                         calibration=samples,
-                        observe=lambda event: emit({**event, "event": "optimization"}))
+                        observe=report_optimization)
                     del samples
                     for reason, count in optimization_report["fallbacks"].items():
                         report["fallbacks"].append({"name": entry["name"], "reason": reason, "occurrences": count})
                 elif entry["action"] == "quantize" and layer_format == "nvfp4":
                     stage = "quantize"
                     result, mse = quantize_nvfp4_tiled(
-                        lambda start, stop: reader.get_tensor(entry["name"], start, stop),
+                        read_rows,
                         entry["shape"], entry["name"], request.device, checkpoint)
                 elif entry["action"] == "quantize":
                     stage = "quantize"
                     result, mse = quantize_tiled(
-                        lambda start, stop: reader.get_tensor(entry["name"], start, stop),
+                        read_rows,
                         entry["shape"], entry["name"], layer_format, request.device, checkpoint,
                         convrot_group_size=entry.get("convrot_group_size") or 256,
                         group_scale_dtype=entry.get("group_scale_dtype") or "F32")
-                if entry["action"] == "quantize":
+                if request.format == "repack":
+                    stage = "write"
+                    entry["sha256"] = writer.copy_raw(entry, source_stats, cancelled)
+                elif entry["action"] == "quantize":
                     stage = "write"
                     for name, value in result.items():
                         checkpoint("Write quantized tensors")
@@ -636,7 +698,9 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                                      "optimization": optimization_report})
             completed_bytes += entry["data_offsets"][1] - entry["data_offsets"][0]
             phase = "Converting weights"
-            if request.format in UNQUANTIZED_FORMATS:
+            if request.format == "repack":
+                phase = "Repacking tensors"
+            elif request.format in UNQUANTIZED_FORMATS:
                 phase = "Saving original-precision tensors" if request.format == "original" else f"Saving {request.format.upper()} tensors"
             emit({"event": "progress", "phase": phase, "fraction": 0.85 * completed_bytes / max(total_bytes, 1),
                   "completed": index + 1, "total": len(conversion_plan["layers"]), "name": entry["name"]})
@@ -644,7 +708,11 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
         if request.optimization_mode == "gptq":
             check_calibration()
         stage = "validate_and_publish"
-        writer.finish(lambda path: validate_output(path, conversion_plan, cancelled=cancelled, emit=emit), cancelled, emit)
+        def verify_export(path):
+            """Validate the staged checkpoint against the conversion plan."""
+            return validate_output(path, conversion_plan, cancelled=cancelled, emit=emit)
+
+        writer.finish(verify_export, cancelled, emit)
     except Exception as error:
         report["status"] = "failed_or_cancelled"
         report["counts"] = {action: sum(e["action"] == action for e in report["layers"])
@@ -662,6 +730,8 @@ def _convert_local(request, emit=lambda event: None, cancelled=lambda: None, wor
                   output_bytes=Path(request.output).stat().st_size)
     report["cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(request.device) if request.device.startswith("cuda") else None
     report["validation"]["structural"] = True
+    if request.format == "repack":
+        report["validation"]["payload_sha256"] = True
     report["counts"] = {action: sum(e["action"] == action for e in report["layers"])
                         for action in ("quantize", "cast", "preserve")}
     report["counts"]["failed"] = 0

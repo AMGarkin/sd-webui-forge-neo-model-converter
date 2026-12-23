@@ -1,5 +1,6 @@
 """Experimental GPTQ rounding on the existing Kitchen NVFP4 storage grid."""
 
+from . import noop
 import math
 
 import comfy_kitchen as ck
@@ -30,13 +31,17 @@ def decode(state, name, shape, device, dtype):
 @torch.inference_mode()
 def quantize_gptq(weight, balanced, name, calibration, evaluation):
     """Run activation-guided NVFP4 rounding for an in-memory weight."""
-    return quantize_gptq_rows(lambda start, stop: weight[start:stop], weight.shape, balanced,
+    def read_rows(start, stop):
+        """Return the requested rows of the in-memory weight matrix."""
+        return weight[start:stop]
+
+    return quantize_gptq_rows(read_rows, weight.shape, balanced,
                               name, calibration, weight.device, evaluation=evaluation)
 
 
 @torch.inference_mode()
 def quantize_gptq_rows(read_rows, shape, balanced, name, calibration, device, *,
-                       evaluation=None, checkpoint=lambda stage: None, progress=lambda fraction, phase: None):
+                       evaluation=None, checkpoint=noop, progress=noop):
     """Use fixed Balanced scales and audit the final codes on calibration inputs."""
     rows, width = shape
     for samples in ((calibration,) if evaluation is None else (calibration, evaluation)):

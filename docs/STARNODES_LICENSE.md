@@ -7,6 +7,8 @@ from commit `1810656675b0bc7872a29ee25377f3a7a6414d3c`. The Kandinsky ImageSR,
 Qwen3-VL variant, and HQ/MaxQ additions use profile data from commit
 `28290f43f958e4e09897005b1cdd325a27b84b9a`. The Ideogram 4.6 recipe uses
 profile data from commit `584bd2a00fe886b75fc9324177a8d5710a27a571`.
+The Bonsai Image 4B and opt-in Qwen Text-Encoder rules use profile data from
+commit `cd91a8f05236e7b280752047f81feae02261d546`.
 This notice applies to that third-party data, not to the original project code.
 
 MIT License

@@ -1,5 +1,6 @@
 """Header inspection and bounded, no-clobber safetensors output."""
 
+from . import noop
 import json
 import math
 import os
@@ -40,7 +41,15 @@ def read_header(path, identities=None):
         size, = struct.unpack("<Q", raw)
         if not 2 <= size <= min(100_000_000, path.stat().st_size - 8):
             raise ValueError("Invalid header size")
-        header = json.loads(stream.read(size), object_pairs_hook=unique_object)
+        return parse_header(stream.read(size), path.stat().st_size)
+
+
+def parse_header(raw, file_size):
+    """Validate a local or remote header against the complete file length."""
+    size = len(raw)
+    header = json.loads(raw, object_pairs_hook=unique_object)
+    if not isinstance(header, dict):
+        raise ValueError("Invalid safetensors header")
     metadata = header.pop("__metadata__", {})
     if not isinstance(metadata, dict) or any(not isinstance(v, str) for v in metadata.values()):
         raise ValueError("Invalid metadata")
@@ -60,25 +69,46 @@ def read_header(path, identities=None):
         if start != cursor:
             raise ValueError("Overlapping or non-contiguous tensor data")
         cursor = end
-    if cursor + size + 8 != path.stat().st_size:
+    if cursor + size + 8 != file_size:
         raise ValueError("Truncated or trailing tensor data")
     return header, metadata
 
 
-def inspect(source, with_metadata=False, *, allow_gptq=False, identities=None):
+def inspect(source, with_metadata=False, *, allow_gptq=False, repack=False, identities=None):
     """Inspect and classify a local model source."""
     from .sources import component_config, read_index, resolve_local, safe_relative, SHARD
     source, shard_files = resolve_local(source)
-    if source.name.endswith(".safetensors.index.json"):
+    from .bin_weights import read_bin, storage_size
+    binary = source.name.endswith((".bin", ".bin.index.json"))
+    reader = read_bin if binary else read_header
+    if source.name.endswith((".safetensors.index.json", ".bin.index.json")):
         index = read_index(source)
         mapping = index["weight_map"]
         files = {}
-        for filename in set(mapping.values()):
+        omitted = None
+        for filename in sorted(set(mapping.values())):
             safe_relative(filename)
-            path = (source.parent / filename).resolve(strict=True)
-            if path.parent != source.parent or path.suffix != ".safetensors":
-                raise ValueError("Shard must be a safetensors file in the index directory")
-            files[path] = read_header(path, identities)
+            candidate = source.parent / filename
+            if binary and not candidate.exists() and not candidate.is_symlink() and candidate.parent == source.parent:
+                from .sources import read_object
+                if omitted is None:
+                    cache = source.with_name(source.name + ".headers.json")
+                    if not cache.is_file() or cache.is_symlink() or not any(
+                            (parent / "ownership.json").is_file() and parent.name.startswith("source-")
+                            for parent in source.parents):
+                        raise FileNotFoundError(candidate)
+                    omitted = read_object(cache, 100)
+                if not filename.endswith(".bin"):
+                    raise ValueError(f"Invalid PyTorch shard: {filename}")
+                fields = ("shape", "dtype", "data_offsets", "storage", "storage_bytes")
+                files[candidate] = ({k: {**{field: v[field] for field in fields}, "unavailable": True}
+                                     for k, v in omitted.items()
+                                     if mapping.get(k) == filename}, {})
+                continue
+            path = candidate.resolve(strict=True)
+            if path.parent != source.parent or path.suffix != (".bin" if binary else ".safetensors"):
+                raise ValueError("Shard must be a matching weight file in the index directory")
+            files[path] = reader(path, identities)
         # Validate standard shard numbering even for an explicit index.
         standard = [SHARD.fullmatch(p.name) for p in files]
         if any(standard):
@@ -86,13 +116,13 @@ def inspect(source, with_metadata=False, *, allow_gptq=False, identities=None):
                 raise ValueError("Conflicting indexed shard sets")
             if {int(m[2]) for m in standard} != set(range(1, int(standard[0][3]) + 1)):
                 raise ValueError("Incomplete indexed shard set")
-    elif source.suffix == ".safetensors":
-        files = {p: read_header(p, identities) for p in (shard_files or [source])}
+    elif source.suffix in (".safetensors", ".bin"):
+        files = {p: reader(p, identities) for p in (shard_files or [source])}
         mapping = None
     else:
-        raise ValueError("Only safetensors checkpoints and shard indexes are accepted")
+        raise ValueError("Only safetensors or PyTorch ZIP .bin checkpoints and shard indexes are accepted")
     gptq = any(name.endswith(".qweight") for header, _ in files.values() for name in header)
-    if gptq:
+    if gptq and not repack:
         if not allow_gptq:
             raise ValueError("Packed GPTQ input requires Original precision; GPTQ casting and requantization are unsupported")
         quant = component_config(source).get("quantization_config")
@@ -103,7 +133,7 @@ def inspect(source, with_metadata=False, *, allow_gptq=False, identities=None):
     for path, (header, metadata) in files.items():
         if GPTQ_ACTIVATIONS_KEY in metadata:
             raise ValueError("This file contains GPTQ activations. Select the original encoder as the source.")
-        if any("quant" in key.lower() for key in metadata):
+        if not repack and any("quant" in key.lower() for key in metadata):
             raise ValueError("Already quantized metadata is not accepted")
         for key, value in metadata.items():
             if key in combined_metadata and combined_metadata[key] != value:
@@ -114,11 +144,11 @@ def inspect(source, with_metadata=False, *, allow_gptq=False, identities=None):
                 raise ValueError(f"Duplicate tensor across shards: {name}")
             if mapping is not None and mapping.get(name) != path.name:
                 raise ValueError(f"Shard index mismatch: {name}")
-            if spec["dtype"].startswith("F8_") or (
+            if not repack and (spec["dtype"].startswith("F8_") or (
                 (name == "weight" or name.endswith(".weight")) and spec["dtype"] not in {"F32", "F16", "BF16"}
             ) or any(
                 marker in name for marker in ("comfy_quant", "weight_scale", "weight_s_rel", "scaled_fp8")
-            ):
+            )):
                 raise ValueError(f"Quantized or unsupported tensor: {name}")
             tensors[name] = {**spec, "file": str(path)}
     if mapping is not None and set(mapping) != set(tensors):
@@ -127,6 +157,8 @@ def inspect(source, with_metadata=False, *, allow_gptq=False, identities=None):
         total = index["metadata"]["total_size"]
         payload = sum(s["data_offsets"][1] - s["data_offsets"][0] for s in tensors.values())
         valid_sizes = {payload}
+        if binary:
+            valid_sizes.add(storage_size(tensors))
         if gptq:
             valid_sizes.add(sum(path.stat().st_size for path in files))
         if type(total) is not int or total not in valid_sizes:
@@ -146,7 +178,9 @@ class TensorReader:
     def __init__(self, path, specs=None, identities=None):
         """Open an owned positional reader for the source tensor payload."""
         self.path = Path(path)
-        self.specs = read_header(path)[0] if specs is None else specs
+        from .bin_weights import read_bin
+        binary = self.path.suffix == ".bin"
+        self.specs = (read_bin if binary else read_header)(path)[0] if specs is None else specs
         self.stream = self.path.open("rb")
         if identities is not None and file_identity(os.fstat(self.stream.fileno())) != identities[str(self.path)]:
             self.stream.close()
@@ -155,7 +189,25 @@ class TensorReader:
         if len(raw) != 8:
             self.stream.close()
             raise ValueError("Truncated tensor header")
-        self.data_start = 8 + struct.unpack("<Q", raw)[0]
+        self.data_start = 0 if binary else 8 + struct.unpack("<Q", raw)[0]
+
+    def payload_digest(self, name, cancelled, target=None):
+        """Hash a tensor in bounded chunks, optionally copying the exact bytes."""
+        from hashlib import sha256
+        start, end = self.specs[name]["data_offsets"]
+        self.stream.seek(self.data_start + start)
+        digest = sha256()
+        remaining = end - start
+        while remaining:
+            cancelled()
+            chunk = self.stream.read(min(remaining, 8 * 1024 * 1024))
+            if not chunk:
+                raise ValueError(f"Truncated tensor data: {name}")
+            digest.update(chunk)
+            if target is not None:
+                target.write(chunk)
+            remaining -= len(chunk)
+        return digest.hexdigest()
 
     def get_tensor(self, name, start=None, stop=None):
         """Read a full tensor or a contiguous interval of rows."""
@@ -211,6 +263,18 @@ class StreamWriter:
         if metadata:
             self.header["__metadata__"] = dict(metadata)
 
+    def copy_raw(self, entry, identities, cancelled):
+        """Copy an unmodified source tensor and return its verification digest."""
+        name = entry["name"]
+        if name in self.header:
+            raise ValueError(f"Output tensor collision: {name}")
+        start = self.stream.tell()
+        with TensorReader(entry["file"], {name: entry}, identities) as source:
+            digest = source.payload_digest(name, cancelled, self.stream)
+        self.header[name] = {"dtype": entry["dtype"], "shape": entry["shape"],
+                             "data_offsets": [start, self.stream.tell()]}
+        return digest
+
     def add(self, name, tensor):
         """Append one tensor and record its output offset."""
         self.add_tiles(name, list(tensor.shape), (tensor,))
@@ -238,7 +302,7 @@ class StreamWriter:
             raise ValueError(f"Incomplete output tensor: {name}")
         self.header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [start, self.stream.tell()]}
 
-    def finish(self, validate, cancelled, emit=lambda event: None):
+    def finish(self, validate, cancelled, emit=noop):
         """Validate and atomically publish the staged safetensors file."""
         self.stream.close()
         header = json.dumps(self.header, separators=(",", ":")).encode()

@@ -66,8 +66,12 @@ def model_profile_choices():
         key = "ctq:" + name
         if canonical_ui_profile(key) == key:
             choices[key] = CTQ_LABELS.get(name, name.replace("_", " "))
+    def label_key(item):
+        """Sort profile choices by label without regard to case."""
+        return item[0].casefold()
+
     return [("Detect model profile (otherwise universal)", "auto"), ("Universal", "universal"),
-            *sorted(((label, key) for key, label in choices.items()), key=lambda item: item[0].casefold())]
+            *sorted(((label, key) for key, label in choices.items()), key=label_key)]
 
 
 def profile_label(profile):

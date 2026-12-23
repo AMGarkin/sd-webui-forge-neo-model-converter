@@ -15,7 +15,10 @@ SOURCE_COMMIT = "b3852dae4383520c8c9aa2003795edf525d097fe"
 SOURCE_SHA256 = "d45f7e607accafe43bc02fad6d23cc3d7259dc30cf63f01dabecf7257e4d6254"
 STAR_REFRESH_SOURCE = ("28290f43f958e4e09897005b1cdd325a27b84b9a",
                        "f843cd315a00e5d0ffcf7002795983249a4edb0f95e87a09312cc83b9f04c813")
+STAR_BONSAI_SOURCE = ("cd91a8f05236e7b280752047f81feae02261d546",
+                      "3884ec0686ec0d9dad871f3be477291ef6e7959b53457b6cbf5f04c9d1019b46")
 RECIPE_SOURCES = {
+    "Bonsai Image 4B": STAR_BONSAI_SOURCE,
     "RMBG-3.0": ("1810656675b0bc7872a29ee25377f3a7a6414d3c",
                  "d91f93f9ef3bb483abe2e276a3c1d64190b7301a634fd5f03d69eacad854e5f6"),
     **dict.fromkeys(("KandinskyImageSR", "Text-Encoder HQ", "Text-Encoder MaxQ"), STAR_REFRESH_SOURCE),
@@ -50,20 +53,40 @@ def catalog_description(profile):
             "custom rules can refine eligible layers. No architecture/key remapping is performed." + scope)
 
 
+def qwen_recipe(tensors):
+    """Limit the Star embedding exception to audited Comfy-Org encoder layouts."""
+    root = "model.language_model."
+    shape = tensors.get(root + "embed_tokens.weight", {}).get("shape")
+    if shape == [248320, 4096] and root + "layers.0.linear_attn.A_log" in tensors:
+        count, variant = 32, "Qwen3.5 9B"
+    elif shape == [151936, 2560] and "model.visual.deepstack_merger_list.0.norm.weight" in tensors:
+        count, variant = 36, "Qwen3-VL 4B"
+    else:
+        return None
+    if (root + f"layers.{count}.input_layernorm.weight" not in tensors
+            and all(root + f"layers.{i}.input_layernorm.weight" in tensors for i in range(count))):
+        return variant
+    return None
+
+
 class CatalogProfile:
-    def __init__(self, profile, pruned=False, *, tensors=()):
+    def __init__(self, profile, pruned=False, *, tensors=(), qwen=None):
         """Load a Star recipe and resolve an applicable checkpoint variant."""
         data, self.catalog_hash = catalog_data()
         self.name = profile.removeprefix("star:")
         if self.name not in data["models"]:
             raise ValueError(f"Unknown Star model profile: {self.name}")
         self.recipe = {**data["default"], **data["models"][self.name]}
-        self.variant = None
+        self.variant = qwen
+        if qwen:
+            self.recipe.update(data["qwen_text"])
         if self.name == "Text-Encoder" and tensors:
             for variant in self.recipe.get("variants", ()):
                 if (all(any(token in key for key in tensors) for token in variant["when_has"])
                         and not any(token in key for key in tensors for token in variant["when_missing"])):
-                    self.variant = "Qwen3-VL"
+                    self.variant = qwen or "Qwen3-VL"
+                    if qwen:
+                        self.recipe["int8_convrot_layers"] = variant["int8_convrot_layers"]
                     self.recipe["blacklist"] = list(dict.fromkeys([*self.recipe["blacklist"], *variant["blacklist_add"]]))
                     break
         self.pruned = pruned
@@ -126,12 +149,13 @@ class CatalogProfile:
         fields = (*protection_fields, *(field for field, _ in self.overrides))
         matches = {field: {token: sum(token in name for name in tensors)
                           for token in self.recipe.get(field, [])} for field in fields}
+        variant_source = STAR_BONSAI_SOURCE if self.variant in ("Qwen3.5 9B", "Qwen3-VL 4B") else STAR_REFRESH_SOURCE
         commit, source_hash = RECIPE_SOURCES.get(self.name, (SOURCE_COMMIT, SOURCE_SHA256))
         return {"name": self.name, "source": SOURCE_URL, "commit": commit,
                 "source_sha256": source_hash, "catalog_sha256": self.catalog_hash, "license": "MIT; see docs/STARNODES_LICENSE.md",
                 "variant": self.variant,
-                "variant_source_commit": STAR_REFRESH_SOURCE[0] if self.variant else None,
-                "variant_source_sha256": STAR_REFRESH_SOURCE[1] if self.variant else None,
+                "variant_source_commit": variant_source[0] if self.variant else None,
+                "variant_source_sha256": variant_source[1] if self.variant else None,
                 "pruned_extra_protection": self.pruned, "pattern_matches": matches,
                 "matching": "case-sensitive literal substring (upstream semantics)",
                 "dtype_hints": "keep_fp16/keep_fp32 preserve source precision; no implicit casting",

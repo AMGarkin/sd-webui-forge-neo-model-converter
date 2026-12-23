@@ -4,6 +4,7 @@ The shared global HF cache is read-only to this application. Deletion is limited
 to inventoried files acquired by the successful, exclusively leased job itself.
 """
 
+from . import noop
 from dataclasses import asdict
 from contextlib import contextmanager
 import errno
@@ -18,7 +19,7 @@ import time
 from urllib.parse import urlparse
 
 from .sources import safe_relative, group_files, group_source, indexed_weight_files, read_object
-from .io import inspect
+from .io import inspect, parse_header, unique_object, GPTQ_ACTIVATIONS_KEY
 from .job_storage import JobLock
 
 SCHEMA = 1
@@ -258,6 +259,106 @@ def select_set(catalog, component, stem):
     return group
 
 
+def _header_range(catalog, name, start, length, *, index=False):
+    """Stream an exact Hub range, refusing whole weight responses before reading."""
+    from huggingface_hub import hf_hub_url
+    from huggingface_hub.utils import build_hf_headers, get_session
+    total = catalog["files"][name]["size"]
+    end = start + length - 1
+    if length <= 0 or start < 0 or end >= total:
+        raise ValueError("Invalid HF header range")
+    url = hf_hub_url(catalog["repo"], name, revision=catalog["commit"])
+    headers = {**build_hf_headers(), "Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+    # Requests strips Hub authorization on cross-host CDN redirects.
+    try:
+        with get_session().get(url, params={"header_start": start}, headers=headers,
+                               stream=True, timeout=(5, 15)) as response:
+            partial = (response.status_code == 206 and
+                       response.headers.get("Content-Range") == f"bytes {start}-{end}/{total}")
+            if not partial and not (index and response.status_code == 200 and start == 0 and length == total):
+                raise ValueError("Expected bounded response")
+            if response.headers.get("Content-Encoding", "identity") != "identity":
+                raise ValueError("Unexpected content encoding")
+            raw = response.raw.read(length + 1)
+    except Exception:
+        # Transport errors may contain signed URLs.
+        raise ValueError("HF header request failed or the server declined the exact byte range") from None
+    if len(raw) != length:
+        raise ValueError("Truncated or oversized HF header range")
+    return raw
+
+
+def remote_headers(catalog, component, stem):
+    """Inspect only the selected immutable HF weight set and its optional shard index."""
+    if catalog.get("offline") or not COMMIT.fullmatch(catalog["commit"]):
+        raise ValueError("An online, pinned HF catalog is required")
+    group = select_set(catalog, component, stem)
+    names = group["files"]
+    mapping = None
+    budget = 100_000_000
+    if group["index"]:
+        name = group["index"]
+        size = catalog["files"][name]["size"]
+        if not 0 < size <= budget:
+            raise ValueError("Invalid HF index size")
+        budget -= size
+        data = json.loads(_header_range(catalog, name, 0, size, index=True), object_pairs_hook=unique_object)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid HF shard index")
+        mapping = data.get("weight_map")
+        names = indexed_weight_files(group, mapping)
+    tensors = {}
+    metadata = {}
+    for name in names:
+        safe_relative(name)
+        total = catalog["files"][name]["size"]
+        if name.endswith(".bin"):
+            from .bin_weights import parse_archive
+            chunks = {}
+
+            def fetch(start, length):
+                """Coalesce adjacent ZIP metadata requests within the preview budget."""
+                nonlocal budget
+                for pos, chunk in chunks.items():
+                    if pos <= start and start + length <= pos + len(chunk):
+                        return chunk[start - pos:start - pos + length]
+                pos = max(0, total - 65536) if start >= total - 65536 else start
+                size = min(total - pos, max(65536, start - pos + length))
+                budget -= size
+                if budget < 0:
+                    raise ValueError("HF metadata preview limit exceeded")
+                chunks[pos] = _header_range(catalog, name, pos, size)
+                return chunks[pos][start - pos:start - pos + length]
+
+            header = parse_archive(total, fetch, remote=True)
+            meta = {}
+        else:
+            size = int.from_bytes(_header_range(catalog, name, 0, 8), "little")
+            if not 2 <= size <= min(budget - 8, total - 8):
+                raise ValueError("Invalid HF header size or preview limit exceeded")
+            budget -= size + 8
+            header, meta = parse_header(_header_range(catalog, name, 8, size), total)
+        if GPTQ_ACTIVATIONS_KEY in meta or any(k in metadata and metadata[k] != v for k, v in meta.items()):
+            raise ValueError("Unsupported or conflicting HF metadata")
+        metadata.update(meta)
+        for key, spec in header.items():
+            if key in tensors or (mapping is not None and mapping.get(key) != Path(name).name):
+                raise ValueError("HF tensor duplicated or assigned to the wrong shard")
+            tensors[key] = {**spec, "file": name} if name.endswith(".bin") else spec
+    if not tensors or (mapping is not None and mapping.keys() != tensors.keys()):
+        raise ValueError("Empty or incomplete HF tensor set")
+    if mapping is not None and "total_size" in data.get("metadata", {}):
+        valid = {sum(s["data_offsets"][1] - s["data_offsets"][0] for s in tensors.values())}
+        if name.endswith(".bin"):
+            from .bin_weights import storage_size
+            valid.add(storage_size(tensors))
+        if any(k.endswith(".qweight") for k in tensors):
+            valid.add(sum(catalog["files"][n]["size"] for n in names))
+        if data["metadata"]["total_size"] not in valid:
+            raise ValueError("HF shard index size mismatch")
+    return tensors
+
+
 def _ancestor(path):
     """Find the closest existing ancestor of a path."""
     path = Path(path).resolve()
@@ -325,7 +426,7 @@ def local_lease(source):
 
 
 class Acquisition:
-    def __init__(self, request, emit=lambda e: None, cancelled=lambda: None):
+    def __init__(self, request, emit=noop, cancelled=noop):
         """Initialize acquisition of an immutable Hugging Face source."""
         self.request, self.emit, self.cancelled = request, emit, cancelled
         self.root = Path(request.hf_cache_dir).resolve()
@@ -411,12 +512,15 @@ class Acquisition:
                 if n.endswith(".json") and catalog["files"][n]["size"] > limit:
                     raise ValueError(f"HF metadata file exceeds its bounded size limit: {n}")
             return sum(catalog["files"][n]["size"] for n in selected), sum(catalog["files"][n]["size"] for n in selected if not valid(n))
+        selection = {}
+        output_estimate = None
+
         def check_space():
             """Ensure the cache filesystem has space for the pending downloads."""
             total, missing = sizes(names)
             # Complete weights can use the exact canonical output plan, not a source-sized guess.
-            reserve = any(n.endswith(".safetensors") and not valid(n) for n in names)
-            return disk_preflight(self.entry, self.request.output, missing, total, reserve_output=reserve)
+            reserve = any(n.endswith((".safetensors", ".bin")) and not valid(n) for n in names)
+            return disk_preflight(self.entry, self.request.output, missing, output_estimate or total, reserve_output=reserve)
         total, missing = sizes(names)
         preflight = check_space()
         completed = sum(catalog["files"][n]["size"] for n in names if valid(n))
@@ -495,8 +599,12 @@ class Acquisition:
                 if catalog["offline"]:
                     raise ValueError(f"HF offline source is incomplete: {n}")
                 progress = Progress(total=catalog["files"][n]["size"])
+                def update_received(received):
+                    """Convert cumulative download bytes to a progress increment."""
+                    return progress.update(received - progress.n)
+
                 path = Path(download_file(catalog["repo"], n, commit, target, catalog["files"][n],
-                    lambda received: progress.update(received - progress.n), self.cancelled))
+                    update_received, self.cancelled))
             if path.resolve() != target.resolve():
                 raise ValueError(f"HF download size/path mismatch: {n}")
 
@@ -506,16 +614,49 @@ class Acquisition:
             fetch(group["index"])
             mapping = _read(local(group["index"])).get("weight_map")
             indexed = indexed_weight_files(group, mapping)
+            if group["index"].endswith(".bin.index.json") and self.request.removal_mode != "full":
+                from .removal import filter_components
+                cache = local(group["index"] + ".headers.json")
+                if cache.is_file():
+                    headers = _read(cache)
+                elif all(valid(n) for n in indexed):
+                    headers = inspect(local(group["index"]), repack=True)
+                    for key, spec in headers.items():
+                        spec["file"] = (folder + "/" if folder else "") + mapping[key]
+                else:
+                    headers = remote_headers(catalog, folder, group["stem"])
+                    _json(cache, headers)
+                if headers.keys() != mapping.keys() or any(
+                        spec["file"] != (folder + "/" if folder else "") + mapping[key]
+                        for key, spec in headers.items()):
+                    raise ValueError("HF PyTorch metadata disagrees with the pinned shard index")
+                kept, _ = filter_components(self.request, headers)
+                required = {v["file"] for v in kept.values()}
+                skipped = sorted(set(indexed) - required)
+                output_estimate = sum(v["data_offsets"][1] - v["data_offsets"][0] for v in kept.values())
+                selection = {"skipped_shards": skipped, "skipped_bytes": sizes(skipped)[0],
+                             "selected_weight_bytes": sizes(required)[0]}
+                self._event(f"Selected {len(required)}/{len(indexed)} PyTorch shards, "
+                            f"skipping {selection['skipped_bytes'] / 1024**3:.2f} GiB")
+                indexed = sorted(required)
             names = sorted(set(indexed + metadata + [group["index"]]))
             total, missing = sizes(names)
             preflight = check_space()
         for n in metadata:
             fetch(n)
         config_name = f"{folder}/config.json" if folder else "config.json"
-        if config_name in metadata:
+        if config_name in metadata and self.request.format != "repack":
             from .layouts import validate_config
             config = _read(local(config_name))
             validate_config(config)
+            if config.get("model_type") == "gemma2" and config.get("hidden_size") == 2304:
+                from .profiles import GEMMA2_TOKENIZER
+                for token in ([folder + "/tokenizer.model", "tokenizer/tokenizer.model"] if folder else ["tokenizer.model"]):
+                    if catalog["files"].get(token, {}).get("sha256") == GEMMA2_TOKENIZER:
+                        names = sorted(set(names + [token]))
+                        total, missing = sizes(names)
+                        preflight = check_space()
+                        break
             quant = config.get("quantization_config")
             if isinstance(quant, dict) and quant.get("quant_method") == "gptq" and self.request.format != "original":
                 raise ValueError("Packed GPTQ input requires Original precision; GPTQ casting and requantization are unsupported")
@@ -553,7 +694,7 @@ class Acquisition:
         complete = all(valid(n) for n in names)
         total, missing = sizes(names)
         if not download and not complete:
-            return {"source_preflight": {**identity, "files": names, "missing_bytes": missing,
+            return {"source_preflight": {**identity, **selection, "files": names, "missing_bytes": missing,
                                         "disk": preflight, "offline": catalog["offline"]},
                     "layers": [], "request": asdict(self.request),
                     "loader_notes": ["Metadata preview only. Weights are downloaded when conversion starts; no architecture/loader claim is made."]}
@@ -561,15 +702,15 @@ class Acquisition:
             for n in names:
                 fetch(n)
         handle = local(group["index"] or group["files"][0])
-        inspect(handle, allow_gptq=self.request.format == "original")
-        if config_name in metadata and _read(local(config_name)).get("_class_name") == "LTX2VideoTransformer3DModel":
+        inspect(handle, allow_gptq=self.request.format == "original", repack=self.request.format == "repack")
+        if self.request.format != "repack" and config_name in metadata and _read(local(config_name)).get("_class_name") == "LTX2VideoTransformer3DModel":
             from .sources import ltx_connector_source
             inspect(ltx_connector_source(handle))
-        self.manifest = {"schema": SCHEMA, **identity, "files": {n: records[n] for n in names}, "complete": True}
+        self.manifest = {"schema": SCHEMA, **identity, "files": records, **selection, "complete": True}
         _json(self.entry / "source-manifest.json", self.manifest)
         self._event("HF source complete; reusing retained weights" if complete else "HF source downloaded and structurally validated")
         data = asdict(self.request)
-        data.update(source=str(handle), source_kind="local", source_provenance={**identity, "offline_catalog": catalog["offline"]})
+        data.update(source=str(handle), source_kind="local", source_provenance={**identity, **selection, "offline_catalog": catalog["offline"]})
         return type(self.request)(**data)
 
     def cleanup_success(self):

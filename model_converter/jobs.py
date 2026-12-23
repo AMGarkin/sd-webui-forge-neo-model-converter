@@ -132,6 +132,8 @@ class Jobs:
                             activity = (f"{event.get('cast', 0)} tensors to cast to {event['format'].upper()}, {event.get('preserve', 0)} tensors retained"
                                         if event.get('format') in PRECISION_DTYPES else
                                         f"{event.get('quantize', 0)} weights to convert, {event.get('preserve', 0)} tensors preserved")
+                            if event.get("format") == "repack":
+                                activity = f"{event['preserve']} tensors to repack"
                             log_console("Ready", f"{event.get('device', '?').upper()}, {event.get('export_engine', '?')}, profile={event.get('profile_label', event.get('profile', '?'))}, precision={event.get('precision_policy', 'uniform')}; {activity}")
                             if event.get("protection_settings"):
                                 log_console("Settings", protection_summary(event["protection_settings"]))
@@ -207,6 +209,8 @@ class Jobs:
                             counts = report.get("counts", {})
                             activity = (f"{counts.get('preserve', 0)} tensors saved in original precision" if request.format == "original" else
                                         f"{counts.get('quantize', 0)} weights converted, {counts.get('preserve', 0)} tensors preserved")
+                            if request.format == "repack":
+                                activity = f"{counts.get('preserve', 0)} tensors repacked and verified"
                             if request.format in PRECISION_DTYPES:
                                 activity = (f"{counts.get('cast', 0)} tensors cast to {request.format.upper()}, "
                                             f"{counts.get('preserve', 0)} tensors retained; no quantization")
@@ -223,7 +227,7 @@ class Jobs:
                                 log_console("Optimization", f"{mode}; {objective}weight MSE improved vs Standard in {optimization['improved_weight_mse_layers']}/{optimization['optimized_layers']} layers; "
                                             f"{learned}{optimization['fallbacks']} reported candidate retentions/fallbacks")
                         else:
-                            action = "cast" if request.format in PRECISION_DTYPES else "preserve" if request.format == "original" else "quantize"
+                            action = "cast" if request.format in PRECISION_DTYPES else "preserve" if request.format in ("original", "repack") else "quantize"
                             log_console("Preview", f"{sum(e['action'] == action for e in report.get('layers', []))} tensors selected for {request.format}; no checkpoint written")
                             if report.get("protection_settings"):
                                 log_console("Settings", protection_summary(report["protection_settings"]))

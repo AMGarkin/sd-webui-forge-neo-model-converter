@@ -18,12 +18,11 @@ Install into Forge Neo as described in the [README](../README.md#installation).
 Use the host's Python environment; do not install another Torch, CUDA or Kitchen
 build just for this extension. ComfyUI, CTQ and StarNodes installations are not required.
 
-The development environment used Windows, an NVIDIA RTX 4060, Python 3.13.17,
+Tested software versions include Python 3.13,
 Torch 2.15.0 (CUDA 13.2 and later 13.4 builds), safetensors 0.8.0,
 comfy-kitchen 0.2.41 and Gradio 4.40.0. HF acquisition was tested with
 huggingface-hub 0.36.2; optional Prodigy must be exactly 2.0.1. These are tested
-versions, not upgrade instructions or a minimum-version guarantee. Other operating
-systems/hardware are not independently validated. Concrete API probes check the
+versions, not upgrade instructions or a minimum-version guarantee. Coverage varies across hardware and operating systems. Concrete API probes check the
 selected format and optimization mode before writing.
 
 Audited snapshots include Forge Neo `b0c9f6c3eecf1adaeb940e12a0c73ae40bfc758a`
@@ -52,17 +51,37 @@ directories. To use an external directory, add it to Forge's model search paths
 or use the CLI. Links that leave a model root are excluded from discovery.
 Inventory is not a compatibility check.
 
-Inputs can be unquantized BF16/FP16/FP32 safetensors weights, complete numbered
+Inputs can be unquantized BF16/FP16/FP32 safetensors or PyTorch ZIP weights, complete numbered
 shard sets, explicit shard indexes, or component directories with one unambiguous
 set. Selecting any numbered shard resolves the full set. A file with a custom
 name also resolves to its sibling index when that index lists the file. If
 several indexes list it, select the intended index directly. Local shard indexes
 are limited to 100 MiB and component and model configs to 16 MiB. An index, when present,
 must agree with all files/tensors. Missing shards, duplicates, conflicting metadata
-and already quantized inputs other than the Original precision GPTQ case below
+and already quantized inputs outside Repack and the Original precision GPTQ case below
 fail. Multiple variants/components require a choice;
-they are not merged automatically. Pickle checkpoints, GGUF and LoRA merging are
+they are not merged automatically. Legacy non-ZIP pickle checkpoints, GGUF and LoRA merging are
 outside this converter. Do not replace source files during conversion.
+
+### PyTorch ZIP inputs
+
+Select a local `.bin`, a `.bin.index.json`, or a Hugging Face weight set such
+as `google/umt5-xxl` → `pytorch_model.bin`. The reader accepts plain state
+dictionaries with contiguous, little-endian, uncompressed tensor storage.
+It interprets a limited set of metadata instructions without unpickling
+objects. Unsupported layouts fail explicitly. Output is always safetensors.
+
+For indexed HF PyTorch weights, Automatic, Text + image, Text encoder only
+and Custom use bounded ZIP metadata requests to select whole shards before
+downloading. A mixed shard is needed even if only one tensor survives.
+Preview reports missing bytes and skipped shards. Keep the cached index and
+metadata together. Select the HF source again to acquire additional shards.
+Full model downloads all shards and writes tied keys separately.
+
+For T5 / UMT5, Automatic keeps `shared.weight` and drops the encoder embedding
+alias only when both reference the exact same storage span and layout.
+The savings table compares logical safetensors payloads, which can exceed
+the PyTorch download size when keys share storage.
 
 ### Hugging Face
 
@@ -123,6 +142,7 @@ processing its tiles.
 | BF16 (dtype conversion) | `bf16` | Floating tensors cast to BF16; no quantization metadata |
 | FP16 (dtype conversion) | `fp16` | Floating tensors cast to FP16; no quantization metadata |
 | Original precision (no quantization) | `original` | Original dtypes; can merge packed GPTQ INT4 |
+| Repack | `repack` | Exact copy of retained tensors, including existing packed weights |
 
 W3A8 and W5A8 require Kitchen APIs tested with comfy-kitchen 0.2.42 and a loader
 that registers `w3a8_int8` and `w5a8_int8`. W3A8 uses Kitchen's default
@@ -140,9 +160,133 @@ Quantized exports use per-module `comfy_quant`, canonical names, packed weights 
 All request `full_precision_matrix_mult=true`: the host dequantizes for compute-dtype
 multiplication. This does not force FP32 or establish accelerated low-bit inference,
 speed gains or total VRAM savings. NVFP4/MXFP8 conversion explicitly uses Kitchen
-eager on CPU/CUDA; export on an RTX 4060 does not establish Blackwell acceleration.
+eager on CPU/CUDA. Successful export does not establish hardware acceleration.
 NVFP4 uses groups of 16 and pads weights to multiples of 16; MXFP8 uses groups
 of 32 and pads to 32. Their scale storage uses Kitchen's blocked layout.
+
+### Gemma 2 2B for Lumina and PiD
+
+For PiD, choose `google/gemma-2-2b-it` or the Gemma 2 IT encoder under
+`Comfy-Org/PixelDiT` → `text_encoders`. The label uses the source repository
+or an explicit Gemma 2 2B IT filename. Unidentified local variants display
+Gemma 2 2B because tensor shapes alone cannot distinguish instruction tuning.
+
+
+Choose `Alpha-VLLM/Lumina-Image-2.0` → `text_encoder` → `model` with Original
+precision or a conversion format. These modes add the required `model.`
+prefix to bare Gemma weights. The standalone `google/gemma-2-2b` namespace
+already has that prefix. HF access to Google weights may require approval.
+For ComfyUI the converter embeds the matching SentencePiece tokenizer as
+`spiece_model`. Local inputs can supply the original `tokenizer.model` beside
+the weights or under `tokenizer/` next to `text_encoder/`. The converter
+checks its SHA-256 against the common Lumina and Google tokenizer.
+Repack preserves existing names and never adds an external tokenizer.
+
+### Component removal and Repack
+
+For an existing Qwen 3.5 W4A8 MOSS-Image encoder, choose **Output format → Repack**
+and **Component removal → Automatic**. Open **Diagnostic details → Preview
+conversion** to review omitted bytes, example names, estimated output payload and
+warnings. The full JSON report lists every omission. For uncached Hugging Face
+weights, selection shows the live header comparison and Preview checks disk
+requirements. Use a local or retained source for a full layer plan. Choose **Repack model** to save a
+separate file. Allow temporary disk space for two copies of the output payload.
+
+Component removal also works with quantization, dtype conversion and original
+precision. Selection runs before precision rules, so protected layers can be
+removed explicitly. Omitted bytes refer to tensors before conversion. Only
+Repack preserves those byte sizes exactly. File sizes include a variable header.
+RAM and VRAM use depend on the loader.
+
+Selecting a local file or Hugging Face weight set automatically compares source payloads.
+The table shows bytes retained by component and savings relative to the source.
+It uses the same selection rules as the worker, including detection weights,
+packed scales and overlapping custom patterns. A zero applies only to the
+current file and preset. N/A means the rule could not be applied. Only bounded
+metadata ranges are requested for this analysis. The HF panel requests the selected index
+and ranges for each safetensors header or PyTorch ZIP directory and metadata
+at the listed commit. The header budget is 100 MB across the set. A server
+that ignores ranges, incomplete shards or unavailable access leave the estimate
+unavailable. The last successful selection is reused in the current session.
+Conversion validates downloaded files independently. Indexed PyTorch sets use the shard selection described above.
+The table shows source bytes before casting, layout changes or quantization.
+
+- **Automatic** applies the Text + image rules to recognized encoders in all
+  formats, including ordinary quantization and dtype exports. Unclassified
+  sources retain all components. Select Full model for the previous behavior.
+  For example, choose an original HF text encoder, INT8 and Automatic to
+  omit optional heads and quantize retained layers in one job.
+- **Text + image** keeps available vision weights. **Text encoder only**
+  additionally drops the recognized vision tower and image projector. Neither
+  mode adds missing weights. Rebuild from the complete source for image use.
+
+| Recognized source | Removed when present in Text + image | Preserved for text conditioning |
+|---|---|---|
+| Qwen VL and Qwen3.5 | LM and MTP heads | Language MLP and loader probes |
+| Qwen3 0.6B (Anima), 1.7B, 4B, 8B, 14B and 32B | LM head | Token embeddings and language layers |
+| Qwen3 MoE 30B-A3B, 235B-A22B, Coder 480B-A35B, Next 80B-A3B and Coder Next | LM head | Experts, routers and language layers |
+| Gemma 2 2B (Lumina 2 and PiD) | LM head when present | Language weights and embedded SentencePiece tokenizer |
+| Gemma 3, Gemma 4 and LTX Gemma | LM head and audio input tower and projector | Per-layer embeddings, text embedding projections and LTX audio/video connectors |
+| ERNIE Image Ministral 3 3B and Prompt Enhancer | None | Tokenizer, embeddings and any LM head |
+| Mistral Small | LM head | Language stack |
+| CLIP-L, CLIP-G and OpenCLIP | None | Text projection and logit scale |
+| T5 and UMT5 | Decoder and LM head | Shared embeddings and encoder |
+
+These presets target prompt encoding. Keep Full model for language generation,
+audio input or CLIP similarity scoring. Support is based on tensor names and
+shapes. Repack preserves the source namespace and does not add host support
+for a new architecture. Verify the loader before relying on a new variant.
+
+- **Full model** keeps all components and ignores custom settings. Removal
+  settings are excluded from saved defaults.
+- **Text encoder only** on supported Qwen layouts removes available
+  `visual`, `lm_head` and `mtp` components. Language `mlp` weights stay intact.
+  Qwen3 size coverage here refers to component removal only. Host support and
+  quantization profiles vary by architecture. Keep Full model for generation of text.
+  For Qwen3-VL, Text encoder only and Custom retain detection modules used
+  by Forge Neo and ComfyUI. Krea2 uses the first DeepStack merger norm and
+  final merger projection. MiniMax H3 uses the unprefixed visual DeepStack
+  norm and the query projection in layer 49. Detection alone does not
+  preserve image conditioning.
+  Recognized T5 encoder-decoder layouts lose the decoder and LM head. Use these
+  outputs only for prompt encoding. Image input, text generation or multi-token
+  prediction may be unavailable. Loaders may warn about missing weights or fail.
+- **Custom** combines selected components with up to 256 case-sensitive glob
+  patterns, one per line. For example, `model.visual.*` matches the entire vision
+  subtree. Repack matches source tensor names. Other formats match canonical
+  names after layout adaptation. Empty selections, unmatched rules, removal of
+  all tensors and partial removal of recognized packed weight groups fail.
+  Custom rules can still break dependencies between modules.
+
+Repack uses Standard on CPU and copies tensors in chunks up to 8 MiB. It skips
+layout conversion, calibration and quantization. It validates retained names,
+shapes, dtypes, metadata and per-tensor SHA-256 before atomic publication. It
+keeps file metadata unchanged, including any references to removed components.
+External configuration files are not embedded. These checks do not establish
+loader support or generation quality.
+
+Worker requests use `"format": "repack"` and default to `"removal_mode": "auto"`.
+Other modes are `full`, `multimodal`, `text_only` and `custom`. Custom accepts `remove_components`
+as a list of component names and `remove_patterns` as multiline text.
+
+### ERNIE Image and Prompt Enhancer
+
+For ComfyUI select `Comfy-Org/ERNIE-Image`, folder `text_encoders`, and choose
+`ministral-3-3b` for image conditioning or `ernie-image-prompt-enhancer`
+for prompt expansion. Convert each file separately. Both use the Mistral
+policy. Text encoder only removes the vision tower and projector when present.
+Automatic and Text + image retain them. All presets retain the embedded
+`tekken_model` and any `lm_head` because prompt expansion needs vocabulary
+logits. Use quantization to shrink the enhancer. Custom removal can break it.
+
+The stripped encoder and enhancer can have identical tensor names and shapes.
+The shared text / Prompt Enhancer label describes this layout. Their trained
+weights serve different purposes. Baidu ERNIE-Image and ERNIE-Image-Turbo
+use `text_encoder` and `pe` respectively for the two roles. These sources
+lack the embedded Tekken tokenizer used by ComfyUI. The converter does not
+synthesize it or add an ERNIE generation pipeline to Forge Neo.
+
+### Precision exports
 
 Original precision assembles shards and applies implemented layout adaptations
 without quantizing or casting. It requires Standard, is not dequantization, and
@@ -304,8 +448,8 @@ missing APIs and invalid output fail rather than changing format/device/budget.
 
 Choose a quantized **Output format** and **GPTQ (calibrated)** in the Model
 Converter tab. Supported formats are FP8 E4M3FN, FP8 E5M2, INT8, INT8 ConvRot,
-W3A8 through W6A8 ConvRot, INT4 ConvRot (W4A4), NVFP4 and MXFP8. BF16, FP16
-and Original precision use Standard.
+W3A8 through W6A8 ConvRot, INT4 ConvRot (W4A4), NVFP4 and MXFP8. BF16, FP16,
+Original precision and Repack use Standard.
 
 1. In Forge, select the original standalone encoder under **VAE / Text Encoder**.
    Forge uses this selection to run the workflow's text conditioning.
@@ -358,45 +502,6 @@ loader contract. Use a quantization-aware CLIP workflow for this layout.
 For the JSON worker, set `"format"` to a supported quantized format,
 `"optimization_mode": "gptq"`, and `"calibration"` to the activation file path.
 
-### Experimental GPTQ pilot for Z-Image
-
-Run this from the converter directory with an existing Python environment
-that provides PyTorch, Safetensors, Comfy Kitchen and Transformers with
-Qwen3 support. Pass the local BF16 Qwen3 4B encoder as a standalone
-`.safetensors` file or a Hugging Face shard index. Use the Z-Image tokenizer
-directory from the model repository or from the Forge install.
-
-```powershell
-& $python -m model_converter.qwen3_gptq_pilot $source `
-    --tokenizer $tokenizer `
-    --prompts examples/zimage-gptq-prompts.json `
-    --device cuda
-```
-
-Progress goes to stderr and the JSON report goes to stdout. Use
-`--output outputs/qwen3-4b-gptq-pilot.safetensors` with an existing output
-directory to save a standalone test encoder. The default calibrates the
-query projection at block 0, the attention output projection at block 17,
-and the MLP down projection at block 34. All other tensors are copied
-in BF16. A saved file is close in size to the original BF16 encoder.
-
-Add `--full` to quantize all 252 attention and MLP projections in Qwen3 4B.
-Use `--output-dir` with an existing directory to write GPTQ, Balanced and
-Thorough AdamW checkpoints with the same layer selection. The converter
-streams packed projections to disk by block. Allow scratch space for
-the three spools plus their published checkpoints. With `--output`, the
-report still compares all three methods and only the GPTQ file is saved.
-Z-Image's conditioning evaluation uses the penultimate decoder block.
-
-The supplied prompts have separate calibration and evaluation sets. To
-evaluate your workflow, replace these lists with distinct prompts in your
-usual languages and styles. Each list accepts 1–64 unique prompts and up
-to 256 tokens per prompt including the Z-Image template. The report compares
-each variant's conditioning with BF16 on the evaluation prompts. Lower MSE
-means closer conditioning. Image fidelity and host inference time require
-their own measurements. For an image comparison, change only the encoder
-between runs and reuse the prompt, seed, denoiser, VAE and sampling settings.
-
 ## Layer policies and precision rules
 
 ### Automatic and manual policies
@@ -407,6 +512,22 @@ Z-Image, Anima, Qwen3 and SenseNova 8B MoT. Qwen3-VL signatures select the Qwen
 VLM policy.
 FLUX.2/Klein with W4A8/W6A8 selects include-MLP; other formats use the BFL policy.
 A manual policy takes priority.
+
+**Bonsai Image 4B** recognizes unpacked Prism ML Binary and Ternary
+transformers by their Klein 4B layout plus a Bonsai repository or local name.
+For a renamed file with no source record select the profile manually.
+Packed GemLite and MLX weights are unsupported. The profile selects 70
+projections and preserves text attention, modulation, inputs and outputs.
+The 169-tensor Diffusers input maps to 149 tensors after QKV fusion.
+A native file may include four additional biases.
+
+**Kandinsky ImageSR 2.0 Flash** detects both published Flash transformers,
+including the Diffusers release. It selects 188 matrices across 47 blocks
+and preserves the bridge, patch embedding, baked tables and final output.
+Use a loader that explicitly implements Flash. The inspected Forge Neo
+has no ImageSR detector and the inspected ComfyUI Kandinsky implementation
+expects separate projections and uniform widths. Successful conversion
+does not establish generation support in either host.
 
 **Kandinsky ImageSR 2.0** detects the released 50-block layout with baked
 conditioning. It selects six attention and feed-forward projections per block
@@ -425,7 +546,20 @@ The manually selected **Text encoder** policy recognizes Qwen3-VL checkpoints
 with visual deepstack keys and without linear-attention keys. The variant
 protects the vision tower and `mtp.fc`. The **Text encoder HQ** and
 **Text encoder MaxQ** policies also protect `mtp.fc`. Embedding lookup tables
-retain their source precision.
+retain their source precision by default.
+
+For the Comfy-Org MOSS Qwen3.5 9B or Krea2 Qwen3-VL 4B BF16 encoder, choose
+**Qwen VLM text encoder** or **Text encoder** and enable **Use profile format
+overrides** with model protection on. Use Standard and INT8 ConvRot with
+group 256 to follow the published module selections. This enables all
+language blocks and INT8 ConvRot token embeddings. Retained language heads
+also use INT8 ConvRot. The vision tower stays in source precision for Krea2.
+MOSS vision blocks use INT8 ConvRot groups 64 and 16 for widths 1152 and
+4304, respectively. The merger, linear-attention gates, `mtp.fc`, and the
+original FP32 recurrent parameters remain untouched. Component removal still
+applies first. Full model selects 317 MOSS or 253 Krea2 weights. Automatic
+selects 309 MOSS or 253 Krea2 weights. Keep Text + image or Automatic for
+visual references. Other text encoder families retain their existing rules.
 
 Universal selects eligible FP32/FP16/BF16 `*.weight` matrices with both dimensions
 at least 64. Validated native policies allow dimensions from 8. Default protections
@@ -566,10 +700,8 @@ model does not consume them. The existing **Extra protection for pruned models**
 switch is unrelated and is unavailable for this recipe.
 
 Actual source-header planning and ComfyUI constructor/shape checks passed, along
-with synthetic mixed export and layer forwards on CPU/CUDA. The owner confirms
-ComfyUI video generation with the corrected ErosMax INT8 artifact and a fresh
-conversion after the SwiGLU fix. The fresh run's precise settings were not supplied;
-this does not establish generation for every format, profile or MiniMax variant.
+with synthetic mixed export and layer forwards on CPU/CUDA. Generation results for other MiniMax variants
+and formats require separate verification.
 The audited Forge installation has no MiniMax model detector; supported quantized
 layers do not supply it.
 
@@ -590,8 +722,8 @@ improvement or bypass layer protections.
 ## Output paths and saved defaults
 
 Local outputs default beside the source. HF diffusion/transformer/uncertain
-components use Forge's diffusion directory; `text_encoder`/`text_encoder_N` use
-its text-encoder directory. Configured external destinations are respected.
+components use Forge's diffusion directory. Both `text_encoder` and `text_encoders`,
+including numbered variants, use its text-encoder directory. Configured external destinations are respected.
 Retained HF inputs keep HF destination routing.
 
 **Output path (optional)** accepts:
@@ -694,18 +826,18 @@ Optional: run from the extension folder with the host interpreter. The tab does
 not require JSON requests or CLI setup.
 
 ```powershell
-$forgePython = 'D:/Forge/venv/Scripts/python.exe' # Replace with your host interpreter.
-& $forgePython -m model_converter.worker capabilities --device cuda
-& $forgePython -m model_converter.worker plan --request request.json
-& $forgePython -m model_converter.worker convert --request request.json --cancel-file cancel.flag
+# Activate the Forge Python environment before running these commands.
+python -m model_converter.worker capabilities --device cuda
+python -m model_converter.worker plan --request request.json
+python -m model_converter.worker convert --request request.json --cancel-file cancel.flag
 ```
 
-Example local request:
+Example request with paths relative to the invocation directory:
 
 ```json
 {
-  "source": "D:/models/model_bf16.safetensors",
-  "output": "D:/models/model_int8_convrot.safetensors",
+  "source": "models/model_bf16.safetensors",
+  "output": "models/model_int8_convrot.safetensors",
   "profile": "auto",
   "format": "int8_convrot",
   "device": "auto",
@@ -725,7 +857,7 @@ Relative directories use the invocation directory; bare local output filenames
 remain source-relative. Format IDs: `float8_e4m3fn`, `float8_e5m2`,
 `int8_tensorwise`, `int8_convrot`, `convrot_w4a4`, `w3a8_int8`, `asym_w4a8_int8`,
 `w5a8_int8`, `w6a8_int8`,
-`nvfp4`, `mxfp8`, `bf16`, `fp16`, `original`.
+`nvfp4`, `mxfp8`, `bf16`, `fp16`, `original`, `repack`.
 
 Mode IDs: `standard`, `balanced`, `thorough`; optimizer IDs: `adamw`, `prodigy`.
 Omitted/null steps mean 2000; numeric zero is rejected unlike the UI sentinel.

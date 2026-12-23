@@ -3,6 +3,7 @@
 Original implementation using Kitchen's layouts and codecs, not CTQ runtime code.
 """
 
+from . import noop
 from collections import Counter
 from contextlib import nullcontext
 from dataclasses import replace
@@ -413,9 +414,9 @@ def _learn(target, original, layout, qdata, params, format, group, options, tile
                         "svd_rank": rank, "fallback": reason, "tile_seed": tile_seed}
 
 
-def quantize_optimized(read_rows, shape, name, format, device, options, checkpoint=lambda stage: None,
-                       group=256, tile_elements=TILE_ELEMENTS, progress=lambda fraction, phase: None,
-                       observe=lambda event: None, group_scale_dtype="F32", *, calibration=None):
+def quantize_optimized(read_rows, shape, name, format, device, options, checkpoint=noop,
+                       group=256, tile_elements=TILE_ELEMENTS, progress=noop,
+                       observe=noop, group_scale_dtype="F32", *, calibration=None):
     """Read bounded rows; serialize one layer's packed CPU output, never its FP32 matrix."""
     import comfy_kitchen as ck
     import torch
@@ -445,7 +446,10 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
         if format == "nvfp4":
             # Keep the existing NVFP4 decode precision and GPTQ tile boundaries.
             notify = progress
-            progress = lambda fraction, phase: notify(.2 * fraction, phase)
+            def progress(fraction, phase):
+                """Reserve the first fifth of NVFP4 progress for scale selection."""
+                return notify(0.2 * fraction, phase)
+
         else:
             from .gptq import CalibratedRounding
             rounding = CalibratedRounding(calibration, shape, name, format, group, device, checkpoint)
@@ -535,11 +539,18 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
                 devices = [weight.device.index] if weight.is_cuda else []
                 with torch.random.fork_rng(devices=devices):
                     torch.manual_seed(tile_seed)
+                    def tile_event(event):
+                        """Attach the layer name and row bounds to tile diagnostics."""
+                        return observe({**event, 'name': name, 'tile_index': start // rows + 1, 'tile_count': (n + rows - 1) // rows, 'row_start': start, 'row_stop': stop})
+
+                    def tile_progress(fraction, phase):
+                        """Translate optimizer progress within a tile to layer progress."""
+                        return progress(0.2 + 0.8 * (start + (stop - start) * (0.1 + 0.9 * fraction)) / n, phase)
+
                     codes, learned = _learn(target, weight, layout, codes, params, format, group,
                                             options, tile_seed, checkpoint,
-                                            lambda fraction, phase: progress(.2 + .8 * (start + (stop-start) * (.1 + .9*fraction)) / n, phase),
-                                            lambda event: observe({**event, "name": name, "tile_index": start // rows + 1,
-                                                "tile_count": (n + rows - 1) // rows, "row_start": start, "row_stop": stop}))
+                                            tile_progress,
+                                            tile_event)
                 info.update(learned)
                 totals["balanced_objective_sum"] += learned["balanced_objective"] * target.numel()
                 totals["final_objective_sum"] += learned["final_objective"] * target.numel()
@@ -597,9 +608,13 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
     if calibrated:
         if rounding is None:
             from .gptq_nvfp4 import quantize_gptq_rows
+            def rounding_progress(fraction, phase):
+                """Map calibrated rounding to the remaining progress interval."""
+                return notify(0.2 + 0.8 * fraction, phase)
+
             output, metrics = quantize_gptq_rows(read_rows, shape, output, name, calibration, device,
                                                 checkpoint=checkpoint,
-                                                progress=lambda fraction, phase: notify(.2 + .8 * fraction, phase))
+                                                progress=rounding_progress)
         else:
             metrics = {"calibration_output_mse": {key: value / (len(calibration) * n) for key, value in rounding.sse.items()},
                        "held_out_output_mse": None,

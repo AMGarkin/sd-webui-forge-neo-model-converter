@@ -1,5 +1,6 @@
 """Portable layer inputs for activation-calibrated text encoder exports."""
 
+from . import noop
 import hashlib
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ MAX_ROWS = 4096
 MAX_LAYER_BYTES = 256 * 1024**2
 
 
-def source_digest(entries, cancelled=lambda: None):
+def source_digest(entries, cancelled=noop):
     """Bind activations to the exact weight files, independent of their directory."""
     paths = sorted({path for entry in entries for path in input_files(entry)})
     combined = hashlib.sha256()
