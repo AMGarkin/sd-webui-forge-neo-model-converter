@@ -132,7 +132,7 @@ def inspect(source, with_metadata=False, *, allow_gptq=False, repack=False, iden
     combined_metadata = {}
     for path, (header, metadata) in files.items():
         if GPTQ_ACTIVATIONS_KEY in metadata:
-            raise ValueError("This file contains GPTQ activations. Select the original encoder as the source.")
+            raise ValueError("This file contains GPTQ activations. Select the original encoder or diffusion checkpoint as the source.")
         if not repack and any("quant" in key.lower() for key in metadata):
             raise ValueError("Already quantized metadata is not accepted")
         for key, value in metadata.items():

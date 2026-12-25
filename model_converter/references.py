@@ -6,7 +6,7 @@ from .catalog import CatalogProfile, qwen_recipe
 from .profiles import bonsai_layout
 from .formats import FORMATS
 from .reference_data import ctq_data, ctq_filter, TOOLS_SOURCE, TOOLS_COMMIT
-from . import compact, engine_profiles, sensenova
+from . import compact, mixed, engine_profiles, sensenova
 
 
 # Map architecture families, never similarly named but unrelated components.
@@ -57,6 +57,11 @@ class ReferenceProtection:
         self.use_profile_formats = use_profile_formats
         self.native = profile in NATIVE_REFERENCES
         self.compact = profile == compact.PROFILE
+        self.mixed = {}
+        if profile in mixed.MAPS and tensors:
+            if not (protect_model and use_profile_formats):
+                raise ValueError(mixed.DESCRIPTION)
+            self.mixed = mixed.assignments(profile, tensors)
         star_name, filters = None, ()
         if self.native:
             star_name, filters = NATIVE_REFERENCES[profile]
@@ -71,7 +76,7 @@ class ReferenceProtection:
         elif profile in engine_profiles.PROFILES:
             if tensors and not engine_profiles.matches(profile, tensors):
                 raise ValueError(f"Input does not match the {engine_profiles.PROFILES[profile].label} layout")
-        elif profile != "universal" and not self.compact:
+        elif profile != "universal" and not self.compact and profile not in mixed.MAPS:
             raise ValueError(f"Unsupported model profile: {profile}")
         if profile == "star:Bonsai Image 4B" and tensors and not bonsai_layout(tensors):
             raise ValueError("Bonsai Image 4B requires unpacked Klein 4B weights with 5 double and 20 single blocks")
@@ -116,6 +121,8 @@ class ReferenceProtection:
         """Return model-specific protection reasons for a tensor."""
         if not self.protect_model:
             return []
+        if self.mixed:
+            return [] if name in self.mixed else ["Outside the pinned mixed precision map"]
         if self.compact:
             return [] if name in compact.FORMATS else ["MiniMax Compact preserves tensors outside its 208-matrix precision map"]
         if self.profile == sensenova.PROFILE:
@@ -148,6 +155,8 @@ class ReferenceProtection:
         """Exempt only known internal projections and audited INT8 tables from general exclusions."""
         if not self.protect_model:
             return False
+        if name in self.mixed:
+            return True
         if self.profile == engine_profiles.FLASH:
             return bool(re.fullmatch(engine_profiles.PROFILES[self.profile].projections, name))
         if self.qwen and name in ("model.language_model.embed_tokens.weight", "lm_head.weight"):
@@ -156,6 +165,8 @@ class ReferenceProtection:
 
     def format_override(self, name, format):
         """Apply an enabled reference format override to an eligible weight."""
+        if name in self.mixed:
+            return self.mixed[name], "Pinned mixed precision map"
         if self.compact and self.use_profile_formats and name in compact.FORMATS:
             target = compact.FORMATS[name]
             return target, f"MiniMax Compact precision map: {name} -> {target}"
@@ -164,7 +175,7 @@ class ReferenceProtection:
     @property
     def format_overrides_available(self):
         """Report whether the active recipe has per-layer format assignments."""
-        return self.compact or (self.qwen_option and self.protect_model) or bool(self.star and any(self.star.recipe.get(field) for field, _ in self.star.overrides))
+        return self.profile in mixed.MAPS or self.compact or (self.qwen_option and self.protect_model) or bool(self.star and any(self.star.recipe.get(field) for field, _ in self.star.overrides))
 
     @property
     def extra_available(self):
@@ -185,6 +196,7 @@ class ReferenceProtection:
         """Report effective protections, reference revisions, and precedence."""
         data, digest = ctq_data()
         return {"profile": self.profile, "model_protection_enabled": self.protect_model,
+                "mixed_source": mixed.MAPS.get(self.profile, {}).get("source"),
                 "compact": compact.details() if self.compact else None,
                 "profile_format_rules_enabled": self.use_profile_formats,
                 "star": self.star_details(tensors),

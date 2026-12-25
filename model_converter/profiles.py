@@ -6,10 +6,11 @@ from pathlib import Path
 from .formats import ROTATED_FORMATS
 from .profile_detection import detect_diffusion_profile, detect_text_profile
 from .reference_data import general_protection, ctq_filter
-from . import compact, engine_profiles, sensenova
+from . import compact, mixed, engine_profiles, sensenova
 
 
 PROFILE_INFO = {
+    **{key: ("Mixed / " + info["label"], mixed.DESCRIPTION) for key, info in mixed.MAPS.items()},
     compact.PROFILE: ("MiniMax H3 Compact W4/W6/INT8 (LokkenJP map)", compact.DESCRIPTION),
     "moss-image-comfy-v1": ("MOSS-Image SFT (Comfy layout)",
                             "Convert block projections; preserve conditioning, modulation, norms and output."),
@@ -27,7 +28,7 @@ PROFILE_INFO = {
                        "Convert the 588 attention and MLP projections listed in the SenseNova Native FP8 and INT8 ConvRot recipes. Other tensors retain source precision."),
     **{key: (rule.label, rule.description) for key, rule in engine_profiles.PROFILES.items()},
 }
-PROFILES = tuple(profile for profile in PROFILE_INFO if profile != compact.PROFILE and profile not in engine_profiles.PROFILES)
+PROFILES = tuple(profile for profile in PROFILE_INFO if profile not in mixed.MAPS and profile != compact.PROFILE and profile not in engine_profiles.PROFILES)
 
 
 def profile_description(profile):

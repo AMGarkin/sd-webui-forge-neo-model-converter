@@ -1,4 +1,4 @@
-"""Portable layer inputs for activation-calibrated text encoder exports."""
+"""Portable layer inputs for activation-calibrated model exports."""
 
 from . import noop
 import hashlib
@@ -32,7 +32,7 @@ def inspect_activations(path, entries):
     header, metadata = read_header(path)
     digest = metadata.get("source_sha256", "")
     if metadata.get(GPTQ_ACTIVATIONS_KEY) != "1" or not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise ValueError("Expected a Model Converter GPTQ activation file bound to its source encoder")
+        raise ValueError("Expected a Model Converter GPTQ activation file bound to its source model")
     missing = []
     for entry in entries:
         if entry["action"] != "quantize":

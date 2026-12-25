@@ -13,7 +13,7 @@ from modules.ui_components import ToolButton
 
 from model_converter.core import Request
 from model_converter.calibration_prompts import DEFAULT_DATASET, EXAMPLE_SOURCES, calibration_examples
-from model_converter.removal import PRESETS, COMPONENTS, savings_table
+from model_converter.removal import PRESETS, removal_options, savings_table
 from model_converter.formats import UNQUANTIZED_FORMATS
 from model_converter.optimization import GPTQ_FORMATS, MODE_CHOICES, OPTIMIZER_CHOICES, THOROUGH_FORMATS
 from model_converter.console import log_console
@@ -145,16 +145,21 @@ def build_tab():
                 format = gr.Dropdown(choices=[label for label, _ in FORMAT_CHOICES], value="FP8 e4m3fn", label="Output format",
                     info="BF16/FP16 cast all floating tensors, including norms and biases, on CPU. Non-floating buffers stay unchanged. These exports use Standard without quantization or layer protections. FP16 overflow fails explicitly.")
                 optimization_mode = gr.Dropdown(choices=[label for label, _ in MODE_CHOICES], value="Standard", label="Optimization",
-                    info="Standard: direct conversion. Balanced: scale search. Thorough: learned rounding. GPTQ: activation-calibrated rounding for text encoders.")
-                removal_mode = gr.Dropdown(choices=[label for label, _ in PRESETS], value="Automatic",
-                    label="Component removal", info="Automatic keeps vision and removes supported generation heads, Gemma audio inputs or T5 decoders before conversion in every format. Choose Full model to retain all components.")
-                with gr.Group(visible=False) as custom_removal:
-                    remove_components = gr.CheckboxGroup(choices=list(COMPONENTS), value=[], label="Remove components")
-                    remove_patterns = gr.Textbox(label="Remove tensor patterns", lines=3, placeholder="model.visual.*",
-                        info="One case-sensitive glob per line. Repack uses source names. Other modes use canonical names. Removal overrides protections and can break loading.")
-                savings = gr.Markdown()
-                gr.Markdown("Repack copies retained tensors on CPU, including quantized weights, without layout changes. "
-                            "Use Diagnostic details to preview the excluded tensors and size.")
+                    info="Standard: direct conversion. Balanced: scale search. Thorough: learned rounding. GPTQ: calibrated rounding for text encoders and diffusion models.")
+                removal_source = gr.State(None)
+                with gr.Accordion("Component removal", visible=False) as removal_panel:
+                    removal_mode = gr.Dropdown(choices=[label for label, _ in PRESETS], value="Automatic",
+                        label="Component removal", info="Automatic keeps vision and removes supported generation heads, Gemma audio inputs or T5 decoders before conversion in every format. Choose Full model to retain all components.")
+                    vision_format = gr.Dropdown(choices=["repack", "bf16", "fp16", "int8_convrot"],
+                        value="repack", visible=False, label="Separate MOSS Vision Patch format",
+                        info="Split only. Writes a second file ending in -vision.safetensors. Use Repack for packed sources.")
+                    with gr.Group(visible=False) as custom_removal:
+                        remove_components = gr.CheckboxGroup(choices=[], value=[], label="Remove components")
+                        remove_patterns = gr.Textbox(label="Remove tensor patterns", lines=3, placeholder="model.visual.*",
+                            info="One case-sensitive glob per line. Repack uses source names. Other modes use canonical names. Removal overrides protections and can break loading.")
+                    savings = gr.Markdown()
+                    gr.Markdown("Repack copies retained tensor bytes on CPU. "
+                                "Use Diagnostic details to preview the excluded tensors and size.")
                 gr.Markdown("Local outputs are saved beside the source. HF outputs use the host's diffusion/text-encoder model folder. "
                             "Sources and existing outputs are never overwritten.")
             with gr.Column(scale=1, min_width=320, elem_id="model_converter_run"):
@@ -166,9 +171,32 @@ def build_tab():
                 result = gr.Textbox(label="Result", lines=2, interactive=False)
         state = gr.State("")
         with gr.Group(visible=False) as calibration_options:
-            gr.Markdown("In txt2img, select the original under **VAE / Text Encoder**. "
-                        "Use that same file as the **Source model file** here. "
-                        "Capture will load the selected workflow if needed.")
+            capture_target = gr.Radio(["Text encoder", "Diffusion model"], value="Text encoder", label="Calibration target",
+                info="Select the same original in Forge and as the local source. Use VAE / Text Encoder for text or Checkpoint for diffusion.")
+            with gr.Group(visible=False) as diffusion_controls:
+                gr.Markdown("Runs short Euler / Simple text-to-image trajectories in Forge without decoding images. "
+                            "Use an unmodified checkpoint and matching encoder and VAE. Forge Interrupt stops capture.")
+                with gr.Row():
+                    diffusion_steps = gr.Slider(2, 64, value=8, step=1, label="Denoising steps")
+                    diffusion_limit = gr.Slider(1, 32, value=4, step=1, label="Maximum prompts")
+                    diffusion_size = gr.Dropdown(["256", "512", "768", "1024"], value="512", label="Square resolution")
+                with gr.Row():
+                    diffusion_cfg = gr.Slider(1, 20, value=1, step=.1, label="Calibration CFG")
+                    diffusion_seed = gr.Number(value=42, precision=0, label="Calibration seed")
+                measure_sensitivity = gr.Checkbox(value=False, label="Measure denoiser sensitivity during capture",
+                    info="Slow. Replays one middle step of the first prompt once per projection. Can add hundreds of model passes.")
+                adaptive = gr.Checkbox(value=False, label="Adaptive precision (W4A8 ConvRot)",
+                    info="Select W4A8 ConvRot, a regular profile and fixed ConvRot 256. Preview measures W4/W5/W6/INT8 errors on captured inputs and allocates precision under the budget.")
+                allocation_budget = gr.Slider(0, 100, value=35, step=1, label="Extra precision budget (%)",
+                    info="0% keeps the W4A8 payload limit. 100% allows the size of INT8 ConvRot. Scales and protected tensors are included.",
+                    visible=False)
+                def show_budget(enabled):
+                    """Show the budget only while adaptive allocation is active."""
+                    return gr.update(visible=enabled)
+
+                adaptive.change(show_budget, adaptive, allocation_budget, queue=False)
+            damping = gr.Number(value=1., minimum=.01, maximum=100, label="GPTQ damping (%)",
+                info="Regularization relative to the mean covariance diagonal. Applied at conversion time.")
             with gr.Row():
                 use_forge_encoder = gr.Button("Use Forge encoder as source", size="sm")
                 example_source = gr.Dropdown(choices=[label for label, _ in EXAMPLE_SOURCES], value=EXAMPLE_SOURCES[0][0],
@@ -189,16 +217,16 @@ def build_tab():
             device = gr.Dropdown(choices=["Automatic", "GPU (CUDA)", "CPU"],
                                  value="Automatic", label="Conversion device", allow_custom_value=True)
             with gr.Row():
+                quant_group = gr.Dropdown(choices=["16", "32", "64"], value="16", label="W3–W6 weight group size",
+                    info="Independent of rotation. Mixed profiles select their own scale groups.")
                 convrot_group_size = gr.Dropdown(choices=["4", "16", "64", "256", "1024"], value="256",
                     label="ConvRot group size", info="INT8 ConvRot and INT4 ConvRot only. With Dynamic on, this is the minimum group size.")
                 dynamic_convrot = gr.Checkbox(value=False, label="Dynamic ConvRot groups",
                     info="Choose the largest compatible group per layer, from the selected minimum up to 1024. Use minimum 64 or 16 to include narrower widths. Grouped W3A8/W4A8/W5A8/W6A8 use 256.")
             with gr.Accordion("Thorough optimization settings", open=False):
-                optimization_optimizer = gr.Dropdown(choices=[label for label, _ in OPTIMIZER_CHOICES],
-                    value="Prodigy + Schedule-Free", label="Learned-rounding optimizer",
-                    info="Prodigy + Schedule-Free requires optional version 2.0.1. Schedule-Free is disabled for this rounding algorithm. AdamW uses Torch. No packages are installed automatically.")
-                optimization_speed = gr.Checkbox(value=False, label="Use Prodigy SPEED",
-                    info="Changes step-size estimation; does not guarantee a faster conversion. Applies only to Prodigy + Schedule-Free.")
+                optimization_optimizer = gr.Dropdown(choices=["AdamW", "Prodigy", "Prodigy + SPEED"],
+                    value="Prodigy", label="Learned-rounding optimizer",
+                    info="AdamW uses Torch. Both Prodigy options require version 2.0.1. SPEED changes step-size estimation and may increase conversion time.")
                 # Gradio 4.40 omits None from initial props; Number then starts at zero.
                 optimization_steps = gr.Number(value=0, minimum=0, maximum=4000, precision=0,
                     label="Maximum learned steps per tile",
@@ -219,11 +247,11 @@ def build_tab():
             with gr.Row():
                 with gr.Column(min_width=320):
                     profile = gr.Dropdown(choices=model_profile_choices(),
-                                          value="auto", label="Conversion policy")
+                                          value="auto", label="Conversion policy", elem_id="model_converter_policy")
                     profile_help = gr.Markdown(profile_description("auto"))
                 with gr.Column(min_width=320):
                     precision_policy = gr.Dropdown(choices=[label for label, _ in PRECISION_CHOICES],
-                        value=PRECISION_CHOICES[0][0], label="Precision preset")
+                        value=PRECISION_CHOICES[0][0], label="Attention precision")
                     gr.Markdown("Mixed presets change attention storage only. Fused attention/MLP projections use one format for the entire tensor. "
                                 "Other eligible layers use the format selected above.")
             with gr.Accordion("Layer protection and profile rules", open=False):
@@ -278,14 +306,16 @@ def build_tab():
         poll = gr.Timer(0.75, active=False)
 
         saved_components = [source_kind, hf_keep, format, optimization_mode, output, device,
-                            convrot_group_size, dynamic_convrot, optimization_optimizer, optimization_speed,
+                            convrot_group_size, dynamic_convrot, optimization_optimizer,
                             optimization_steps, optimization_seed, optimization_early_stop, optimization_patience,
                             optimization_min_gain, precision_policy, protect_layers, protect_general, protect_model,
                             profile_formats, pruned_protection, first_blocks, last_blocks, preserve_patterns,
                             layer_rules, save_report]
         for component in (folder, source, hf_repo, hf_revision, hf_component, hf_set, profile,
                           status, result, diagnostics, defaults_status, calibration, calibration_prompts, capture_status,
-                          example_source, calibration_dataset, removal_mode, remove_components, remove_patterns):
+                          capture_target, diffusion_steps, diffusion_limit, diffusion_size, diffusion_cfg, diffusion_seed, damping,
+                          adaptive, allocation_budget, measure_sensitivity,
+                          example_source, calibration_dataset, removal_mode, remove_components, remove_patterns, vision_format, quant_group):
             component.do_not_save_to_config = True
 
         def save_converter_defaults(*values):
@@ -311,8 +341,9 @@ def build_tab():
                    selected_precision="uniform", first=0, last=0, keep_patterns="", overrides="", pruned=False,
                    general=True, model=True, formats=False, kind="local", repo="", revision="", component=None,
                    weight_set=None, keep=True, catalog=None, protections=True, rotation_group=256, dynamic_rotation=False,
-                   optimization="standard", optimizer="prodigy", speed=False, steps=None, seed=0,
-                   early_stop=True, patience=100, min_gain=.1, activation_file="", removal="auto", components=None, patterns="", command="convert"):
+                   optimization="standard", optimizer="prodigy", steps=None, seed=0,
+                   early_stop=True, patience=100, min_gain=.1, activation_file="", damping_percent=1.,
+                   calibration_target="Text encoder", allocate=False, budget=35, inspected_source=None, removal="auto", components=None, patterns="", weight_group="16", patch_format="repack", command="convert"):
             """Validate a UI request and start its conversion or preview worker."""
             if previous:
                 try:
@@ -332,7 +363,8 @@ def build_tab():
                 kind = choice_value(SOURCE_CHOICES, kind)
                 selected_precision = choice_value(PRECISION_CHOICES, selected_precision)
                 optimization = choice_value(MODE_CHOICES, optimization)
-                optimizer = choice_value(OPTIMIZER_CHOICES, optimizer)
+                speed = optimizer == "Prodigy + SPEED"
+                optimizer = "prodigy" if speed else choice_value(OPTIMIZER_CHOICES, optimizer)
                 origin = None
                 hf_fields = {}
                 if kind == "huggingface":
@@ -350,10 +382,15 @@ def build_tab():
                         raise ValueError("Select a model or paste its file path first.")
                     src = local_source(src, selected_folder)
                     origin = provenance(src)
-                target = (hf_output_path(origin, fmt, models_path, dst, write_report, base_dir=script_path, roots=host_roots())
-                          if origin else output_path(src, fmt, dst, write_report, base_dir=script_path))
+                identity = (kind, src, catalog["commit"], component, weight_set) if kind == "huggingface" else (kind, src)
+                if choice_value(PRESETS, removal) != "auto" and inspected_source != identity:
+                    raise ValueError("Source changed. Wait for component detection and select removal settings again.")
+                percent = float(budget) if allocate and optimization == "gptq" and calibration_target == "Diffusion model" else None
+                suffix = fmt if percent is None else f"adaptive_convrot_{percent:g}pct"
+                target = (hf_output_path(origin, suffix, models_path, dst, write_report, base_dir=script_path, roots=host_roots())
+                          if origin else output_path(src, suffix, dst, write_report, base_dir=script_path))
                 if kind == "local" and clean_path(dst):
-                    target = output_path(src, fmt, dst, write_report, base_dir=script_path)
+                    target = output_path(src, suffix, dst, write_report, base_dir=script_path)
                 # Only automatic host routes are created; an explicit path keeps
                 # the existing requirement that its parent already exists.
                 if origin and not clean_path(dst):
@@ -365,6 +402,7 @@ def build_tab():
                                             keep_last_blocks=last, preserve_patterns=keep_patterns or "",
                                             layer_rules=overrides or "", pruned_protection=pruned,
                                             protect_general=general, protect_model=model, use_profile_formats=formats,
+                                            quant_group=int(weight_group), vision_format=patch_format,
                                             removal_mode=choice_value(PRESETS, removal),
                                             remove_components=tuple(components or ()), remove_patterns=patterns or "",
                                             protect_layers=protections,
@@ -373,6 +411,8 @@ def build_tab():
                                             optimization_use_speed=speed, optimization_steps=None if steps in (None, 0) else int(steps), optimization_seed=int(seed),
                                             optimization_early_stop=early_stop, optimization_patience=int(patience),
                                             optimization_min_delta=float(min_gain) / 100,
+                                            gptq_damping=float(damping_percent) / 100 if optimization == "gptq" else .01,
+                                            allocation_percent=percent,
                                             calibration=(str((Path(script_path) / clean_path(activation_file)).resolve())
                                                          if optimization == "gptq" and clean_path(activation_file) else ""),
                                             source_provenance=origin, **hf_fields), command, temp_dir=host_temp_dir())
@@ -437,9 +477,10 @@ def build_tab():
                   precision_policy, first_blocks, last_blocks, preserve_patterns, layer_rules, pruned_protection,
                   protect_general, protect_model, profile_formats, source_kind, hf_repo, hf_revision,
                   hf_component, hf_set, hf_keep, hf_catalog, protect_layers, convrot_group_size, dynamic_convrot,
-                  optimization_mode, optimization_optimizer, optimization_speed, optimization_steps, optimization_seed,
-                  optimization_early_stop, optimization_patience, optimization_min_gain, calibration,
-                  removal_mode, remove_components, remove_patterns]
+                  optimization_mode, optimization_optimizer, optimization_steps, optimization_seed,
+                  optimization_early_stop, optimization_patience, optimization_min_gain, calibration, damping,
+                  capture_target, adaptive, allocation_budget,
+                  removal_source, removal_mode, remove_components, remove_patterns, quant_group, vision_format]
         monitor_outputs = [progress, result, diagnostics, report, start, preview, status, poll, prepare_report, report_file]
         for button, command in ((preview, "plan"), (start, "convert")):
             def launch_command(*args, cmd=command):
@@ -479,48 +520,93 @@ def build_tab():
         folder.input(select_folder, folder, source, queue=False)
         header_cache = gr.State({})
 
+        def component_headers(kind, selected_folder, src, repo, revision, component, weight_set, catalog, cache):
+            """Read the selected local or pinned remote header without acquiring weights."""
+            kind = choice_value(SOURCE_CHOICES, kind)
+            if kind == "huggingface":
+                if (not catalog or catalog.get("repo") != repo.strip()
+                        or catalog.get("requested_revision") != (revision.strip() or "main")
+                        or component is None or not weight_set):
+                    return None
+                identity = (kind, repo.strip(), catalog["commit"], component, weight_set)
+                cached = cache.get("selection") if cache is not None else None
+                if cached and cached[0] == identity:
+                    tensors = cached[1]
+                else:
+                    tensors = remote_headers(catalog, "" if component == "." else component, weight_set)
+                    if cache is not None:
+                        cache["selection"] = (identity, tensors)
+                return identity, tensors, {"repo": repo.strip()}, weight_set
+            if src:
+                src = local_source(src, selected_folder)
+                return (kind, src), inspect(src, repack=True), provenance(src), src
+            return None
+
+        header_errors = (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError)
+
+        def refresh_removal(kind, selected_folder, src, repo="", revision="", component=None,
+                            weight_set=None, catalog=None, cache=None):
+            """Reset all source-bound choices and show only effective removal options."""
+            modes, components, advanced = (), [], False
+            identity, estimate = None, ""
+            try:
+                selection = component_headers(kind, selected_folder, src, repo, revision, component,
+                                              weight_set, catalog, cache)
+                if selection:
+                    identity, tensors, origin, name = selection
+                    modes, components, advanced = removal_options(tensors)
+                    if len(modes) > 1 and not advanced:
+                        estimate = savings_table(tensors, modes[0], origin=origin, source=name, modes=modes)
+            except header_errors:
+                return (gr.update(visible=True, open=True, label="Component inspection"),
+                        gr.update(visible=False, value="Automatic", choices=["Automatic"]),
+                        gr.update(value=[], choices=[], visible=False), "", gr.update(visible=False),
+                        gr.update(value="repack", visible=False),
+                        "Component estimate unavailable. Preview the source for details.", None)
+            labels = [label for label, key in PRESETS if key in modes] or ["Automatic"]
+            return (gr.update(visible=len(modes) > 1, open=not advanced,
+                              label="Advanced component removal" if advanced else "Encoder components"),
+                    gr.update(visible=len(modes) > 1, choices=labels, value=labels[0]),
+                    gr.update(choices=components, value=[], visible=bool(components)),
+                    "", gr.update(visible=False), gr.update(visible=False, value="repack"), estimate, identity)
+
         def update_savings(kind, selected_folder, src, mode, components, patterns,
                            repo="", revision="", component=None, weight_set=None, catalog=None, cache=None):
-            """Compare local or commit-pinned HF tensor spans without loading model weights."""
-            remote = choice_value(SOURCE_CHOICES, kind) == "huggingface"
+            """Compare retained bytes after a user changes removal settings."""
             try:
-                if remote:
-                    if not catalog or catalog.get("repo") != repo.strip() or catalog.get("requested_revision") != (revision.strip() or "main"):
-                        return "List repository components to inspect tensor headers."
-                    if component is None or not weight_set:
-                        return "Select a component and weight set for a header-only estimate."
-                    folder_name = "" if component == "." else component
-                    identity = (catalog["repo"], catalog["commit"], folder_name, weight_set)
-                    cached = cache.get("selection") if cache is not None else None
-                    if cached and cached[0] == identity:
-                        tensors = cached[1]
-                    else:
-                        tensors = remote_headers(catalog, folder_name, weight_set)
-                        if cache is not None:
-                            cache["selection"] = (identity, tensors)
-                elif src:
-                    src = local_source(src, selected_folder)
-                    tensors = inspect(src, repack=True)
-                else:
+                selection = component_headers(kind, selected_folder, src, repo, revision, component,
+                                              weight_set, catalog, cache)
+                if not selection:
                     return ""
-                origin = {"repo": repo.strip()} if remote else provenance(src)
-                return savings_table(tensors, choice_value(PRESETS, mode), components or (), patterns or "",
-                                     origin=origin, source=weight_set if remote else src)
-            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
-                if remote:
-                    return "HF header estimate unavailable. Check access, shard metadata and HTTP range support. Conversion still validates the downloaded source."
+                _, tensors, origin, name = selection
+                mode = choice_value(PRESETS, mode)
+                modes, _, advanced = removal_options(tensors)
+                if mode not in modes or (advanced and mode != "custom"):
+                    return ""
+                return savings_table(tensors, mode, components or (), patterns or "", origin=origin, source=name, modes=modes)
+            except header_errors:
                 return "Component estimate unavailable. Preview the source for details."
 
-        savings_inputs = [source_kind, folder, source, removal_mode, remove_components, remove_patterns,
-                          hf_repo, hf_revision, hf_component, hf_set]
-        gr.on(triggers=[control.change for control in savings_inputs], fn=update_savings,
-              inputs=[*savings_inputs, hf_catalog, header_cache], outputs=savings,
+        sources = [source_kind, folder, source, hf_repo, hf_revision, hf_component, hf_set]
+        gr.on(triggers=[control.change for control in sources],
+              fn=refresh_removal, inputs=[*sources, hf_catalog, header_cache],
+              outputs=[removal_panel, removal_mode, remove_components, remove_patterns, custom_removal,
+                       vision_format, savings, removal_source], trigger_mode="always_last", show_progress="hidden")
+        settings = [removal_mode, remove_components, remove_patterns]
+        gr.on(triggers=[control.input for control in settings], fn=update_savings,
+              inputs=[*sources[:3], *settings, *sources[3:], hf_catalog, header_cache], outputs=savings,
               trigger_mode="always_last", show_progress="hidden")
 
         def show_custom_removal(mode):
             """Expose manual removal controls only for the custom preset."""
             return gr.update(visible=choice_value(PRESETS, mode) == "custom")
-        removal_mode.change(show_custom_removal, removal_mode, custom_removal, queue=False)
+        removal_mode.input(show_custom_removal, removal_mode, custom_removal, queue=False)
+
+        def show_patch_format(mode):
+            """Expose the independent patch format for paired MOSS exports."""
+            return gr.update(visible=choice_value(PRESETS, mode) == "split")
+
+        removal_mode.input(show_patch_format, removal_mode, vision_format, queue=False)
 
         def update_start(fmt):
             """Update the job controls after a start attempt."""
@@ -563,11 +649,24 @@ def build_tab():
 
         example_source.change(show_example_source, example_source, [calibration_dataset, calibration_prompts], queue=False)
 
-        def select_forge_encoder(kind, selected_folder, selected_source):
-            """Copy the selected Forge encoder into the source picker."""
+        def update_capture_target(target):
+            """Switch host sources and clear stale activation paths."""
+            diffusion = target == "Diffusion model"
+            label = "Use Forge checkpoint as source" if diffusion else "Use Forge encoder as source"
+            return gr.update(visible=diffusion), gr.update(value=label), "", ""
+
+        capture_target.input(update_capture_target, capture_target,
+                             [diffusion_controls, use_forge_encoder, calibration, capture_status], queue=False)
+
+        def select_forge_encoder(kind, selected_folder, selected_source, target="Text encoder"):
+            """Copy the selected Forge encoder or diffusion checkpoint into the source picker."""
             try:
                 from model_converter.forge_calibration import selected_encoder_files
-                paths = selected_encoder_files()
+                if target == "Diffusion model":
+                    from model_converter.forge_diffusion import selected_checkpoint
+                    paths = [selected_checkpoint()]
+                else:
+                    paths = selected_encoder_files()
                 if not paths:
                     raise ValueError("Select an original standalone text encoder in Forge's VAE / Text Encoder dropdown first.")
                 models = model_choices()
@@ -589,14 +688,15 @@ def build_tab():
             except Exception as error:
                 return gr.skip(), gr.skip(), gr.skip(), gr.skip(), exception_message(error)
 
-        use_forge_encoder.click(select_forge_encoder, [source_kind, folder, source],
+        use_forge_encoder.click(select_forge_encoder, [source_kind, folder, source, capture_target],
                                 [source_kind, folder, source, calibration, capture_status], queue=False)
 
-        def record_calibration(kind, selected_folder, selected_source, example_choice, dataset, prompts, job_id):
+        def record_calibration(kind, selected_folder, selected_source, example_choice, dataset, prompts, job_id,
+                               target="Text encoder", steps=8, limit=4, size="512", cfg=1., seed=42, measure=False):
             """Capture conditioning inputs and return the activation artifact path."""
             try:
                 if choice_value(SOURCE_CHOICES, kind) != "local":
-                    raise ValueError("Choose the original standalone encoder on Local disk to capture from Forge.")
+                    raise ValueError("Choose the original model on Local disk to capture from Forge.")
                 try:
                     active = jobs.snapshot(job_id) if job_id else None
                 except KeyError:
@@ -609,17 +709,25 @@ def build_tab():
                 folder_path = Path(models_path) / "ModelConverterCalibration"
                 folder_path.mkdir(parents=True, exist_ok=True)
                 output = folder_path / (src.stem + f".{uuid4().hex[:8]}.gptq-activations.safetensors")
-                result = capture_loaded_encoder(src, output, examples, provenance=provenance)
+                if target == "Diffusion model":
+                    from model_converter.forge_diffusion import capture_loaded_diffusion
+                    result = capture_loaded_diffusion(src, output, examples, provenance=provenance,
+                        steps=int(steps), prompt_limit=int(limit), size=int(size), cfg=cfg, seed=int(seed), measure=measure)
+                else:
+                    result = capture_loaded_encoder(src, output, examples, provenance=provenance)
                 count = len(result["unobserved"])
                 details = (f"{count} mapped projections were not exercised. Preview to check coverage."
                            if count else "Ready to preview or quantize.")
                 samples = result["examples"]
                 dataset_label = f" from {samples['dataset']}" if samples["kind"] == "huggingface_dataset" else ""
+                if target == "Diffusion model":
+                    details = f"{steps} steps per prompt. " + details
                 return result["path"], f"Captured {result['captured']} projections using {samples['count']} examples{dataset_label}. {details}"
             except Exception as error:
-                return gr.skip(), exception_message(error)
+                return "", exception_message(error)
 
-        capture.click(record_calibration, [source_kind, folder, source, example_source, calibration_dataset, calibration_prompts, state],
+        capture.click(record_calibration, [source_kind, folder, source, example_source, calibration_dataset, calibration_prompts, state,
+                      capture_target, diffusion_steps, diffusion_limit, diffusion_size, diffusion_cfg, diffusion_seed, measure_sensitivity],
                       [calibration, capture_status], queue=False)
         refresh.click(refresh_models, [folder, source], [folder, source], queue=False)
         def update_source_kind(kind):

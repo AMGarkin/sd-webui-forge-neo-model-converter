@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .capture import capture_activations
 from .layouts import inspect_canonical
+from .io import file_identity
 from .profile_detection import detect_text_profile
 
 
@@ -19,7 +20,7 @@ def _key(name):
     return name
 
 
-def matching_projections(encoders, tensors):
+def matching_projections(encoders, tensors, *, normalize=_key):
     """Match canonical weight names to loaded Forge linear modules."""
     import torch
 
@@ -28,17 +29,17 @@ def matching_projections(encoders, tensors):
         linears = {}
         for name, module in encoder.named_modules():
             if isinstance(module, torch.nn.Linear):
-                linears.setdefault(_key(name + ".weight"), []).append(module)
+                linears.setdefault(normalize(name + ".weight"), []).append(module)
         matching = {}
         for name, spec in tensors.items():
-            matches = [module for module in linears.get(_key(name), ()) if list(module.weight.shape) == spec["shape"]]
+            matches = [module for module in linears.get(normalize(name), ()) if list(module.weight.shape) == spec["shape"]]
             if len(matches) == 1:
                 matching[name] = matches[0]
         if matching:
             candidates.append(matching)
     candidates.sort(key=len, reverse=True)
     if not candidates or (len(candidates) > 1 and len(candidates[0]) == len(candidates[1])):
-        raise ValueError("Could not identify a unique loaded encoder with the source projection keys and shapes.")
+        raise ValueError("Could not identify a unique loaded model with the source projection keys and shapes.")
     if len({id(module) for module in candidates[0].values()}) != len(candidates[0]):
         raise ValueError("Multiple source weights map to the same loaded projection.")
     return candidates[0]
@@ -60,6 +61,51 @@ def selected_encoder_files():
                 key.endswith(("embed_tokens.weight", "token_embedding.weight")) for key in keys):
             sources.add(path)
     return sorted(sources)
+
+
+def deferred_verifier(*patchers):
+    """Validate direct safetensors slots exposed by Forge Neo Memory without loading weights."""
+    import torch
+
+    slots = {}
+    for patcher in patchers:
+        stage = getattr(getattr(patcher, "model", None), "_forge_memory_stage", None)
+        for slot in getattr(stage, "slots", ()):
+            if slot.parameter and slot.name == "weight":
+                slots.setdefault(slot.module, []).append(slot)
+    offsets = {}
+
+    def verify(module, spec):
+        """Require one unchanged file and the exact physical byte range for this projection."""
+        matches = slots.get(module, ())
+        if len(matches) != 1 or "parts" in spec or "file" not in spec:
+            return False
+        slot = matches[0]
+        source = slot.source
+        path = Path(spec["file"])
+        if (path.suffix.lower() not in (".safetensors", ".sft") or getattr(source, "path", None) != path
+                or source.version != file_identity(path.stat()) or source.shape != tuple(spec["shape"])
+                or source.dtype != {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}.get(spec["dtype"])
+                or slot.dtype != module.weight.dtype):
+            return False
+        if path not in offsets:
+            with path.open("rb") as stream:
+                offsets[path] = 8 + int.from_bytes(stream.read(8), "little")
+        start, end = spec["data_offsets"]
+        return source.offset == offsets[path] + start and source.size == end - start
+
+    return verify
+
+
+def release_capture_models(*patchers):
+    """Offload only capture models under the Forge queue lock and release cached VRAM."""
+    from backend import memory_management as memory
+
+    targets = [p.model for p in patchers if p is not None]
+    keep = [item for item in memory.current_loaded_models
+            if not any(getattr(item.model, "model", None) is target for target in targets)]
+    memory.free_memory(1e30, memory.get_torch_device(), keep_loaded=keep)
+    memory.soft_empty_cache()
 
 
 def capture_loaded_encoder(source, output, prompts, *, provenance=None):
@@ -88,6 +134,10 @@ def capture_loaded_encoder(source, output, prompts, *, provenance=None):
         if root is None:
             raise ValueError("The loaded workflow has no exposed text-conditioning modules.")
         modules = matching_projections(root.children(), tensors)
-        result = capture_activations(source, output, modules, [SdConditioning([text]) for text in examples],
-                                     loaded.get_learned_conditioning, provenance=provenance)
+        try:
+            result = capture_activations(source, output, modules, [SdConditioning([text]) for text in examples],
+                                         loaded.get_learned_conditioning, provenance=provenance,
+                                         verify_deferred=deferred_verifier(clip.patcher))
+        finally:
+            release_capture_models(clip.patcher)
         return {**result, "examples": provenance}

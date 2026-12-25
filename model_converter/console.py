@@ -56,9 +56,9 @@ def optimization_summary(selection):
         return ""
     mode = selection.get("mode", "standard")
     if mode == "gptq":
-        return "Optimization: GPTQ with captured encoder inputs and Balanced scales"
+        return "Optimization: GPTQ with captured model inputs and Balanced scales"
     if mode == "thorough":
-        optimizer = ("Prodigy + Schedule-Free (Schedule-Free off)" if selection['optimizer'] == 'prodigy' else "AdamW")
+        optimizer = ("Prodigy" if selection['optimizer'] == 'prodigy' else "AdamW")
         if selection.get('use_speed') and selection['optimizer'] == 'prodigy':
             optimizer += " + SPEED"
         stopping = (f"early stop on (patience {selection.get('patience', 100)}, improvement {selection.get('min_delta', .001):.2%})"

@@ -92,9 +92,14 @@ set, metadata and required dependencies are acquired, not the whole repository.
 LTX-2/2.5 also needs sibling connectors from that revision; original MiniMax H3
 Image needs its PDD schedule. Repository Python is never executed.
 
-Existing HF authentication is used. Accept gated-model terms and configure
-authentication in the host environment beforehand; there is no token-management
-UI. Authentication/invalid-revision errors do not silently select cached alternatives.
+Accept gated-model terms with the same account used for your Hugging Face login.
+The host login takes priority. When Forge redirects `HF_HOME` to `diffusers`
+and no token is available there, the converter also checks the standard Hub
+login under `~/.cache/huggingface/token` (respecting `XDG_CACHE_HOME`).
+This fallback applies only to huggingface.co and respects `HF_TOKEN_PATH`
+and `HF_HUB_DISABLE_IMPLICIT_TOKEN`. The converter never copies the token
+into its settings or download cache. Authentication and revision errors
+do not silently select cached alternatives.
 
 **Keep downloaded source files after conversion** defaults on. Sources live under
 `<configured models root>/ModelConverterSources` and appear by repository/commit/
@@ -180,9 +185,73 @@ For ComfyUI the converter embeds the matching SentencePiece tokenizer as
 `spiece_model`. Local inputs can supply the original `tokenizer.model` beside
 the weights or under `tokenizer/` next to `text_encoder/`. The converter
 checks its SHA-256 against the common Lumina and Google tokenizer.
-Repack preserves existing names and never adds an external tokenizer.
+Repack normally preserves existing names and never adds an external tokenizer.
+The MOSS Vision Patch explicitly normalizes the visual prefix.
+
+### MOSS Vision Patch
+
+Start with a complete Qwen3.5 9B MOSS encoder. Under **Component removal** choose
+**MOSS Vision only (Patch)** to write a companion using the main output format,
+or **MOSS Text + separate Vision Patch** to produce a text-only encoder and
+`<output-stem>-vision.safetensors`. The latter exposes a separate patch format.
+Choose Repack to preserve the stored weights, including existing INT8 weights.
+For an unpacked tower you can also select BF16, FP16 or INT8 ConvRot.
+The split uses Standard for the
+companion and the selected optimizer for text. Both files are validated before
+publication. Each file is published atomically without replacement. A race
+on the second path can leave the validated patch alone and fails the job.
+
+In Forge Neo select both matching files under **VAE / Text Encoder** for
+reference images. The patch exports `visual.*` including the merger. Repack
+copies the tensor payloads unchanged. INT8 ConvRot uses rotation groups
+64, 16 and 256 for the 110 projections. A stripped encoder cannot supply
+missing vision weights. The patch does not contain a VAE or a text model.
+For ComfyUI use a complete encoder unless your workflow combines the two
+state dictionaries. Krea2 uses an integrated tower and DeepStack mergers.
+
+Worker requests use `removal_mode` of `vision` or `split`. For split exports
+`vision_format` defaults to `repack`. The combined report includes a
+`vision_patch` section with its own destination, validation and layer list.
+
+### Mixed precision maps
+
+Choose a quantized output, fixed ConvRot 256, a **Mixed /** profile, model
+protection and **Use profile format overrides**. Leave the precision policy
+uniform to follow the map. Preview the actual format counts before exporting.
+Select the checkpoint variant explicitly. Matching shapes cannot distinguish
+fine-tunes. Unlisted tensors remain in source precision.
+
+| Model | Manual variants |
+|---|---|
+| Anima Base v1.0, Aesthetic v1.1, Turbo v1.2b, 2.9B preview | Quality, Balanced, Compact |
+| MOSS-Image Base and SFT | Quality, Balanced, Compact |
+| Krea2 Raw and Turbo | Compact, Compact Plus |
+| MOSS Qwen3.5 9B | Quality, Compact for language weights. Use split for a separate INT8 tower. |
+| Krea2 Qwen3-VL 4B | Quality, Compact including 104 INT8 visual projections. Keep vision enabled. |
+
+These are static assignments derived from [NekoPatsu](https://huggingface.co/NekoPatsu)
+checkpoint headers. Each entry in `model_converter/mixed_maps.json` pins the
+source file and revision. The worker uses local symmetric Kitchen grids,
+FP8 relative scales, INT8 ConvRot embeddings and the selected local optimizer.
+It does not reproduce learned codebooks, SafeD008, sensitivity calibration or
+the author's output quality. Profile tiers and optimizer modes are independent.
+
+**W3–W6 weight group size** (`quant_group`) accepts 16 (default), 32 or 64.
+This controls how many weights share a scale, independently of ConvRot.
+Mixed profiles override this setting with W4 groups of 32 and W5/W6 groups
+of 64, except Anima Balanced which uses W6 groups of 16 based on stored scale
+shapes. MiniMax Compact requires 16. Use Preview to check the installed Kitchen.
 
 ### Component removal and Repack
+
+Selecting a local file or a Hugging Face weight set resets removal settings.
+**Encoder components** appears when the header identifies removable encoder
+weights. The menu and savings estimate stay hidden for recognized diffusion
+models, VAEs and encoders without removable components. Custom checkboxes
+list only groups that can actually lose tensors after loader protections.
+Both MOSS patch choices require a complete compatible vision tower.
+For unclassified weights, expand **Advanced component removal** and choose
+**Custom** to enter patterns. Check the preview before exporting.
 
 For an existing Qwen 3.5 W4A8 MOSS-Image encoder, choose **Output format → Repack**
 and **Component removal → Automatic**. Open **Diagnostic details → Preview
@@ -399,14 +468,15 @@ protections or the host inference kernel.
 | Thorough | Balanced plus adjacent-grid learned rounding using a weight-derived SVD objective | None with AdamW; Prodigy 2.0.1 when selected |
 
 See [optional Prodigy installation](../README.md#optional-prodigy). Thorough defaults
-to **Prodigy + Schedule-Free**; choose **AdamW** explicitly if Prodigy is absent.
+to **Prodigy**. Choose **AdamW** explicitly if Prodigy is absent.
 Missing/incompatible Prodigy fails preflight rather than silently choosing AdamW.
-Schedule-Free is disabled.
 
 Under **Advanced options → Thorough optimization settings**:
 
-- **Use Prodigy SPEED** defaults off. It changes step-size estimation, can increase
-  or decrease conversion time, and affects neither AdamW nor inference.
+- Choose **Prodigy + SPEED** in **Learned-rounding optimizer** to change how
+  Prodigy estimates step size. Conversion may take more or less time. If you
+  previously enabled SPEED with the checkbox, select this option and save
+  your defaults again.
 - **Maximum learned steps per tile**: zero/empty means automatic **2000** for either
   optimizer. An explicit integer 1–4000 takes priority.
 - **Optimization seed** defaults to 0; range 0–4294967295. It controls rounding,
@@ -444,6 +514,75 @@ include reasons. Aggregate counts are per-layer/reason entries, not failed-layer
 counts; some tiles can retain Balanced while the layer improves overall. OOM,
 missing APIs and invalid output fail rather than changing format/device/budget.
 
+### GPTQ for diffusion models
+
+1. Select the original floating-point checkpoint in Forge with its matching
+   text encoder and VAE. Use a plain text-to-image workflow without LoRA,
+   ControlNet, image references or inpainting.
+2. Select a quantized output and **GPTQ (calibrated)**. Set **Calibration
+   target** to **Diffusion model** and click **Use Forge checkpoint as source**.
+3. Choose representative prompts and click **Capture activations**. Forge
+   runs a separate Euler / Simple pass without decoding or saving images.
+   Defaults are up to four prompts, eight steps each, 512 square, CFG 1 and
+   seed 42. Each prompt increments the seed. Use Forge Interrupt to stop.
+4. Preview the conversion to check projection coverage. Reuse the activation
+   file for the same source when changing formats or **GPTQ damping (%)**.
+   Start at 1%. Higher values regularize the covariance more strongly.
+   Compare results on other prompts before choosing a setting.
+
+The recorder divides up to 2,048 input rows per projection across prompts
+and timesteps. Allow several GB of disk space for the capture plus temporary
+storage. The MOSS-Image SFT pilot used about 3 GB per capture. Increasing
+resolution or CFG can raise peak VRAM use. Capture requires a compatible
+Forge workflow and matching linear projections. After capture, the converter
+asks Forge to offload the models used for calibration and release cached VRAM.
+
+With Forge Neo Memory, capture can verify deferred floating-point weights
+directly against their safetensors file, version, dtype, shape and byte range.
+If the host cannot provide an unambiguous mapping, reload with standard
+loading and capture again.
+
+Forge moves Anima's `llm_adapter` to the Qwen text encoder. New captures
+record its inputs during prompt encoding. Older diffusion captures without
+adapter inputs keep those matrices in source precision and report the change.
+Capture again to apply the full mixed profile. Missing denoiser projections
+still block conversion.
+
+### Adaptive precision for diffusion GPTQ
+
+Use **W4A8 ConvRot**, **GPTQ (calibrated)** and **Diffusion model**.
+Choose Auto or a regular protection profile, disable profile format overrides
+and keep fixed ConvRot 256. Enable **Adaptive precision (W4A8 ConvRot)**.
+Start with an existing diffusion capture from the same source. Preview
+reads samples from the weights and activations, so it takes longer than
+an ordinary header preview. Conversion recomputes the plan.
+
+**Extra precision budget (%)** controls how much space can be spent above
+the W4A8 plan. At 35%, if W4A8 needs 6 GB and INT8 needs 10 GB, the limit
+is 7.4 GB. The limit covers tensor payloads, scales and per-module metadata.
+The safetensors header and optional report are separate. Protected weights,
+explicit layer rules and attention overrides retain their assignments.
+The slider sets a ceiling. Whole-matrix choices and conservative rounding
+of costs can leave space unused. For API requests set `allocation_percent`
+to 0–100 or omit it to disable allocation.
+
+The planner samples up to 128 weight rows and 128 activation rows per
+eligible matrix. It measures relative output error after decoding Kitchen
+W4A8, W5A8, W6A8 and INT8 ConvRot candidates. Dynamic programming selects
+one format per matrix. GPTQ then optimizes rounding for the chosen formats.
+The scores estimate sensitivity before GPTQ. They do not predict image quality.
+
+For an additional measurement, enable **Measure denoiser sensitivity during
+capture** before recording. This can add hundreds of forward passes, especially
+expensive with disk streaming. Forge replays one middle step of the first
+prompt with seeded noise at 5% of each projection's RMS output, one projection
+at a time. The relative change in the denoiser prediction weights that
+projection's error. Replay inputs are excluded from the calibration samples.
+The measurement covers one denoising step, not a full generation. Projections
+without a measurement use local error alone. Reuse the resulting file to
+compare multiple budgets. The report lists each candidate's cost and error,
+the chosen formats and the number of measured projections.
+
 ### GPTQ for text encoders
 
 Choose a quantized **Output format** and **GPTQ (calibrated)** in the Model
@@ -472,6 +611,8 @@ Original precision and Repack use Standard.
    capture. To reuse an existing file, paste its path under **Reuse a
    captured activation file**.
 
+### GPTQ coverage and rounding for both targets
+
 Each selected linear matrix needs captured inputs. The preview reports
 missing projections by name. Capture them on a workflow that exercises
 them, or explicitly preserve them with the layer policy. This matters for
@@ -489,7 +630,7 @@ the same rotation for calibration inputs and weight rounding. The worker
 decodes each candidate to audit layer-output MSE on the original captured
 inputs and keeps Balanced where the candidate fails to improve that metric.
 W3A8 through W6A8 use symmetric grouped grids with the stored codebook for W3A8. The scope of
-automatic capture depends on what the loaded Forge conditioning workflow
+automatic capture depends on what the loaded Forge workflow
 exposes. A successful export adds structural validation. Check the target
 loader for the model's particular architecture. For large input widths, the
 dense covariance and its factorization can exceed available VRAM. A CPU
@@ -613,7 +754,7 @@ the master off bypasses that safeguard too.
 
 ### Presets and custom rules
 
-Default **Precision preset** uses the main format for all eligible weights.
+The default **Attention precision** setting keeps the format assigned by the selected output and profile rules.
 Other presets keep attention in source precision or use FP8 E4M3FN/INT8 ConvRot.
 Fused attention/MLP projections use one format for the entire tensor.
 
@@ -642,7 +783,7 @@ overrides are reported. Filenames identify the main format; inspect details for 
 
 Select **MiniMax H3 Compact W4/W6/INT8 (LokkenJP map)** under Conversion policy,
 then enable **Use profile format overrides**. Keep **Enable layer protections**
-and **Model-specific layer protection** on, the uniform precision preset, zero
+and **Model-specific layer protection** on, the default **Attention precision** setting, zero
 first/last-block keeps, and no custom keep/format rules for the exact map.
 Use fixed **ConvRot group size 256**, with Dynamic off. **W4A8 ConvRot** is a
 convenient main-format choice; the enabled recipe sets each target's actual format.

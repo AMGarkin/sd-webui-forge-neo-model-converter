@@ -12,8 +12,10 @@ from .optimization import _encode, _grouped_grid, _levels, _rotate, _units
 TOKEN_TILE = 256
 
 
-def _inverse_factor(samples, device, checkpoint=noop, *, format=None, group=256):
+def _inverse_factor(samples, device, checkpoint=noop, *, format=None, group=256, damping=.01):
     """Build the inverse factor used for column compensation."""
+    if not 0 < damping <= 1:
+        raise ValueError("Invalid GPTQ damping fraction")
     width = samples.shape[1]
     hessian = torch.zeros((width, width), dtype=torch.float32, device=device)
     for batch in samples.split(TOKEN_TILE):
@@ -22,7 +24,7 @@ def _inverse_factor(samples, device, checkpoint=noop, *, format=None, group=256)
         batch = _rotate(batch.to(device=device, dtype=torch.float32), format, group)
         hessian.addmm_(batch.T, batch, alpha=1 / len(samples))
     diagonal = hessian.diagonal()
-    damp = diagonal.mean() * .01
+    damp = diagonal.mean() * damping
     if not torch.isfinite(damp) or damp <= 0:
         raise ValueError("Calibration activations have zero or non-finite energy")
     diagonal.add_(damp)
@@ -87,14 +89,14 @@ def validate_samples(samples, width, name):
 class CalibratedRounding:
     """Refine and audit each Balanced tile while retaining its original layout parameters."""
 
-    def __init__(self, samples, shape, name, format, group, device, checkpoint):
+    def __init__(self, samples, shape, name, format, group, device, checkpoint, damping=.01):
         """Prepare the activation-derived factor for calibrated rounding."""
         validate_samples(samples, shape[1], name)
         self.samples = samples
         self.format = format
         self.group = group
         self.checkpoint = checkpoint
-        self.factor = _inverse_factor(samples, device, checkpoint, format=format, group=group)
+        self.factor = _inverse_factor(samples, device, checkpoint, format=format, group=group, damping=damping)
         self.sse = dict(balanced=0., gptq=0.)
 
     def refine(self, weight, layout, codes, params, balanced):

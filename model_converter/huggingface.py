@@ -26,6 +26,26 @@ SCHEMA = 1
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 
 
+def _fallback_token():
+    """Use the standard Hub login only when Forge redirects an empty HF home."""
+    from huggingface_hub import constants, get_token
+
+    if (constants.ENDPOINT != "https://huggingface.co" or constants.HF_HUB_DISABLE_IMPLICIT_TOKEN
+            or "HF_TOKEN_PATH" in os.environ or Path(constants.HF_HOME).name.casefold() != "diffusers"
+            or get_token()):
+        return None
+    cache = Path(os.path.expandvars(os.getenv("XDG_CACHE_HOME", "~/.cache"))).expanduser()
+    try:
+        token = (cache / "huggingface" / "token").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError):
+        raise ValueError("Cannot read the standard Hugging Face login file.") from None
+    if token and not token.isprintable():
+        raise ValueError("Invalid standard Hugging Face login file.")
+    return token or None
+
+
 def _hash(value):
     """Hash a source identity or cache record."""
     return hashlib.sha256(value.encode()).hexdigest()[:24]
@@ -124,7 +144,8 @@ def _download_file(repo, name, commit, target, expected, emit_bytes, cancelled):
     from huggingface_hub.utils import get_session, build_hf_headers
     url = hf_hub_url(repo, name, revision=commit)
     cancelled()
-    metadata = get_hf_file_metadata(url, timeout=10)
+    token = _fallback_token()
+    metadata = get_hf_file_metadata(url, timeout=10, token=token)
     if metadata.commit_hash != commit or metadata.size != expected["size"]:
         raise ValueError(f"HF file metadata revision/size mismatch: {name}")
     # Preserve interrupted bytes only in an application-owned per-entry area.
@@ -141,7 +162,7 @@ def _download_file(repo, name, commit, target, expected, emit_bytes, cancelled):
     offset = partial.stat().st_size if partial.exists() else 0
     if offset > expected["size"]:
         raise ValueError("Partial download is larger than its immutable source")
-    headers = build_hf_headers()
+    headers = build_hf_headers(token=token)
     # Signed CDN locations do not need the user's HF bearer token. requests also
     # strips authorization on cross-host redirects from the authenticated Hub.
     location = metadata.location
@@ -209,7 +230,7 @@ def inventory(repo, revision, cache_root, api=None):
     root.mkdir(parents=True, exist_ok=True)
     catalog = root / ("catalog-" + _hash(repo + "@" + (revision or "main")) + ".json")
     try:
-        info = (api or HfApi()).model_info(repo, revision=revision or "main", files_metadata=True)
+        info = (api or HfApi(token=_fallback_token())).model_info(repo, revision=revision or "main", files_metadata=True)
         if not COMMIT.fullmatch(info.sha or ""):
             raise ValueError("HF did not return an immutable commit")
         if COMMIT.fullmatch(revision or "") and info.sha != revision:
@@ -268,7 +289,7 @@ def _header_range(catalog, name, start, length, *, index=False):
     if length <= 0 or start < 0 or end >= total:
         raise ValueError("Invalid HF header range")
     url = hf_hub_url(catalog["repo"], name, revision=catalog["commit"])
-    headers = {**build_hf_headers(), "Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
+    headers = {**build_hf_headers(token=_fallback_token()), "Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}
     # Requests strips Hub authorization on cross-host CDN redirects.
     try:
         with get_session().get(url, params={"header_start": start}, headers=headers,

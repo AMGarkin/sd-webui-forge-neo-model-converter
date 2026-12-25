@@ -54,7 +54,7 @@ for the tested software versions and compatibility limits.
 ### Optional: Prodigy
 
 **Standard**, **Balanced**, and **Thorough with AdamW** work without Prodigy.
-To use Thorough with **Prodigy + Schedule-Free**, install version **2.0.1** in
+To use Thorough with **Prodigy**, install version **2.0.1** in
 the Python environment used by Forge Neo. With Forge closed, run this PowerShell
 command from its installation folder:
 
@@ -66,8 +66,7 @@ If your environment is named `.venv`, replace `venv` with `.venv`. For a custom
 or portable installation, use its actual Python executable. `--no-deps` keeps
 pip from changing Forge's dependencies. Restart Forge after installing.
 
-Despite the package's name, Schedule-Free is disabled in this converter. Prodigy
-is an optional optimizer for learned rounding, not another output format.
+Prodigy is an optional optimizer for learned rounding.
 
 ## Quick start
 
@@ -121,7 +120,7 @@ Keep it installed if another tool in that environment uses it.
 - [convert_to_quant](https://github.com/silveroxides/convert_to_quant) — model protection data and learned-rounding research references.
 - [comfy-model-tools](https://github.com/Comfy-Org/comfy-model-tools) — reference for general layer selection and ConvRot export.
 - [Diffusers](https://github.com/huggingface/diffusers) — architecture and tensor-layout references.
-- [Prodigy + Schedule-Free](https://github.com/LoganBooker/prodigy-plus-schedule-free) — optional learned-rounding optimizer.
+- [Prodigy](https://github.com/LoganBooker/prodigy-plus-schedule-free) — optional learned-rounding optimizer.
 - [AdaRound](https://arxiv.org/abs/2004.10568) — research on learned rounding; this converter uses its own data-free SVD objective.
 
 Original project code is licensed under [AGPL-3.0](LICENSE). Bundled third-party

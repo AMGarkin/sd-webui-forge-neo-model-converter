@@ -19,7 +19,7 @@ from .formats import (FORMATS, UNQUANTIZED_FORMATS, MICROSCALED_FORMATS, ROTATED
 
 MODES = ("standard", "balanced", "thorough", "gptq")
 MODE_CHOICES = [(name.title(), name) for name in MODES[:-1]] + [("GPTQ (calibrated)", "gptq")]
-OPTIMIZER_CHOICES = [("Prodigy + Schedule-Free", "prodigy"), ("AdamW", "adamw")]
+OPTIMIZER_CHOICES = [("Prodigy", "prodigy"), ("AdamW", "adamw")]
 THOROUGH_FORMATS = FORMATS
 GPTQ_FORMATS = FORMATS
 TILE_ELEMENTS = 1024 * 1024
@@ -69,8 +69,9 @@ def settings(request, formats, probe=False):
         if unsupported:
             raise ValueError("GPTQ has no verified rounding adapter for " + ", ".join(sorted(unsupported)))
         if not request.calibration:
-            raise ValueError("Select a GPTQ activation file captured from the source text encoder.")
-        result["calibration"] = "captured encoder layer inputs"
+            raise ValueError("Select a GPTQ activation file captured from the source model.")
+        result["calibration"] = "captured layer inputs"
+        result["gptq_damping"] = request.gptq_damping
     if mode == "thorough":
         unsupported = set(formats) - set(THOROUGH_FORMATS)
         if unsupported:
@@ -99,7 +100,7 @@ def optimizer_class(options):
     except importlib.metadata.PackageNotFoundError:
         version = None
     if version != PRODIGY_VERSION:
-        raise ValueError(f"Thorough with Prodigy + Schedule-Free requires optional prodigy-plus-schedule-free=={PRODIGY_VERSION}; found {version or 'not installed'}. "
+        raise ValueError(f"Thorough with Prodigy requires optional prodigy-plus-schedule-free=={PRODIGY_VERSION}; found {version or 'not installed'}. "
                          "Install that version separately without upgrading host dependencies, or select AdamW, Balanced or Standard.")
     from prodigyplus.prodigy_plus_schedulefree import ProdigyPlusScheduleFree
     return ProdigyPlusScheduleFree
@@ -259,7 +260,7 @@ def _balanced_grouped(weight, layout, qdata, params, format, checkpoint, group_s
     for ratio in SCALE_RATIOS[1:]:
         checkpoint(f"Balanced grouped-scale search ({ratio:g})")
         limit = weight.abs().amax(-1, keepdim=True) * ratio
-        _, codes, candidate = quantize_layout(weight.clamp(-limit, limit), format, group_scale_dtype=group_scale_dtype)
+        _, codes, candidate = quantize_layout(weight.clamp(-limit, limit), format, group_scale_dtype=group_scale_dtype, quant_group=params.group_size)
         score = (layout.dequantize(codes, candidate).float() - weight).square().sum(-1)
         better = score < error
         qdata = torch.where(better[:, None], codes, qdata)
@@ -281,8 +282,8 @@ def _grouped_grid(params, bits):
     import torch
     has_codebook = params.codebook is not None
     if (has_codebook != (bits == 3) or params.correction is not None or params.mma_packed
-            or params.group_size != 16 or params.convrot_groupsize != 256):
-        raise ValueError("Grouped rounding requires canonical symmetric storage, group 16 and rotation 256")
+            or params.group_size not in (16, 32, 64) or params.convrot_groupsize != 256):
+        raise ValueError("Grouped rounding requires canonical symmetric storage, group 16/32/64 and rotation 256")
     # Kitchen reserves code 0 on the symmetric 5- and 6-bit grids.
     first = 1 if bits in (5, 6) else 0
     codes = torch.arange(first, 1 << bits, device=params.scale.device, dtype=torch.int32)
@@ -416,7 +417,7 @@ def _learn(target, original, layout, qdata, params, format, group, options, tile
 
 def quantize_optimized(read_rows, shape, name, format, device, options, checkpoint=noop,
                        group=256, tile_elements=TILE_ELEMENTS, progress=noop,
-                       observe=noop, group_scale_dtype="F32", *, calibration=None):
+                       observe=noop, group_scale_dtype="F32", *, calibration=None, quant_group=16):
     """Read bounded rows; serialize one layer's packed CPU output, never its FP32 matrix."""
     import comfy_kitchen as ck
     import torch
@@ -452,7 +453,8 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
 
         else:
             from .gptq import CalibratedRounding
-            rounding = CalibratedRounding(calibration, shape, name, format, group, device, checkpoint)
+            rounding = CalibratedRounding(calibration, shape, name, format, group, device, checkpoint,
+                                          damping=options.get("gptq_damping", .01))
     rows = max(128, tile_elements // k // 128 * 128)
     scalar = format.startswith("float8_") or format == "int8_tensorwise"
     global_scale = None
@@ -493,7 +495,7 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
                 del tile, codes, params
                 progress(.05 + .15 * min(start + rows, n) / n, "Searching quantization scales")
             chosen_scale = global_scale * SCALE_RATIOS[min(range(len(errors)), key=errors.__getitem__)]
-        specs = storage_contract(format, shape, group_scale_dtype)
+        specs = storage_contract(format, shape, group_scale_dtype, quant_group)
         dtypes = {"I8": torch.int8, "U8": torch.uint8, "F32": torch.float32,
                   "F8_E4M3": torch.float8_e4m3fn, "F8_E5M2": torch.float8_e5m2}
         output = {name + suffix: torch.empty(spec["shape"], dtype=dtypes[spec["dtype"]]) for suffix, spec in specs.items()}
@@ -501,7 +503,7 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
             stop = min(start + rows, n)
             progress(.2 + .8 * start / n, "Optimizing quantization scales")
             weight = read(start, stop)
-            layout, base_codes, base_params = quantize_layout(weight, format, group, global_scale, group_scale_dtype)
+            layout, base_codes, base_params = quantize_layout(weight, format, group, global_scale, group_scale_dtype, quant_group)
             baseline_decoded = layout.dequantize(base_codes, base_params).float()[:stop-start, :k]
             totals["baseline_sse"] += (baseline_decoded - weight).square().sum(dtype=torch.float64).item()
             del baseline_decoded
@@ -585,7 +587,7 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
             del state, quant, codes, params, decoded, weight
             progress(.2 + .8 * stop / n, "Saving optimized weights")
     output[name.removesuffix("weight") + "comfy_quant"] = torch.tensor(
-        list(json.dumps(quantization_config(format, group), sort_keys=True).encode()), dtype=torch.uint8)
+        list(json.dumps(quantization_config(format, group, quant_group), sort_keys=True).encode()), dtype=torch.uint8)
     for key, value in output.items():
         if not torch.isfinite(value.float()).all():
             raise ValueError(f"Non-finite optimized storage: {key}")
@@ -614,7 +616,7 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
 
             output, metrics = quantize_gptq_rows(read_rows, shape, output, name, calibration, device,
                                                 checkpoint=checkpoint,
-                                                progress=rounding_progress)
+                                                progress=rounding_progress, damping=options.get("gptq_damping", .01))
         else:
             metrics = {"calibration_output_mse": {key: value / (len(calibration) * n) for key, value in rounding.sse.items()},
                        "held_out_output_mse": None,
@@ -622,7 +624,7 @@ def quantize_optimized(read_rows, shape, name, format, device, options, checkpoi
                                               "gptq": totals["final_sse"] / count},
                        "tiles_retained_from_balanced": totals["gptq_retained"], "tiles": len(tile_reports)}
         objective = metrics["calibration_output_mse"]
-        report.update(gptq=metrics, calibration_rows=len(calibration),
+        report.update(gptq=metrics, calibration_rows=len(calibration), gptq_damping=options.get("gptq_damping", .01),
                       final_weight_mse=metrics["decoded_weight_mse"]["gptq"],
                       balanced_objective=objective["balanced"], final_objective=objective["gptq"],
                       elapsed_seconds=time.monotonic() - started, weight_mse_growth_limit=None)

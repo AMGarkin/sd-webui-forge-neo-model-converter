@@ -8,7 +8,8 @@ from .profiles import GEMMA2_LABEL, gemma2_label, gemma2_prefix, ministral_ident
 
 
 PRESETS = [("Automatic", "auto"), ("Full model", "full"), ("Text + image", "multimodal"),
-           ("Text encoder only", "text_only"), ("Custom", "custom")]
+           ("Text encoder only", "text_only"), ("MOSS Vision only (Patch)", "vision"),
+           ("MOSS Text + separate Vision Patch", "split"), ("Custom", "custom")]
 QWEN3VL_PROBES = ("model.visual.deepstack_merger_list.0.norm.",
                   "model.visual.merger.linear_fc2.")
 H3_NORM = "visual.deepstack_merger_list.0.norm."
@@ -137,6 +138,10 @@ def check_packed_groups(tensors, removed):
 def filter_components(request, tensors):
     """Select retained keys and report omitted payload before planning any computation."""
     mode = request.removal_mode
+    if mode in ("vision", "split"):
+        from .vision import extract
+        selection = extract(tensors)
+        return selection if mode == "vision" else (tensors, None)
     if mode == "auto":
         mode = "multimodal"
     if mode == "full":
@@ -204,6 +209,60 @@ def filter_components(request, tensors):
              "retained_for_detection": retained, "count": len(removed), "payload_bytes": size, "warnings": warnings})
 
 
+def removal_options(tensors):
+    """Return applicable presets, removable components and advanced-only visibility."""
+    from .profiles import detect_profile
+    from .vision import extract
+
+    family = encoder_family(tensors)
+    if not family:
+        # Packed or partial diffusion checkpoints may fail strict profile detection.
+        if not tensors or any(k.startswith((
+                "model.diffusion_model.", "diffusion_model.", "first_stage_model.",
+                "input_blocks.", "double_blocks.", "single_blocks.", "transformer_blocks.",
+                "net.blocks.", "layers.0.proj.ffn_down.", "blocks.0.attn.wq.",
+                "encoder.conv_in.", "decoder.conv_in.", "quant_conv.", "post_quant_conv.",
+                "decoder.up_blocks.", "decoder.mid_block.")) for k in tensors):
+            return (), [], False
+        if detect_profile(tensors) != "universal":
+            return (), [], False
+
+    def omitted(mode, components=()):
+        """Check the worker's actual selection including protected detection modules."""
+        request = SimpleNamespace(format="repack", removal_mode=mode, remove_components=components,
+                                  remove_patterns="")
+        try:
+            _, info = filter_components(request, tensors)
+        except ValueError:
+            return None
+        return info["count"] if info else 0
+
+    components = [key for key, (prefixes, _) in COMPONENTS.items()
+                  if any(name.startswith(prefixes) for name in tensors) and omitted("custom", (key,))]
+    if not family:
+        return ("auto", "custom"), components, True
+    auto = omitted("auto")
+    text = omitted("text_only")
+    if not components and not auto and not text:
+        # A stripped Qwen tower can make Automatic unavailable. Keep all remaining keys.
+        return (("full",) if auto is None else ()), [], False
+    modes = ["auto"] if auto is not None else []
+    modes.append("full")
+    if "visual" in components or "vision_projector" in components:
+        if omitted("multimodal") is not None:
+            modes.append("multimodal")
+    if text:
+        modes.append("text_only")
+    if family == "Qwen3.5" and "visual" in components:
+        try:
+            extract(tensors)
+        except ValueError:
+            pass
+        else:
+            modes.extend(("vision", "split"))
+    return (*modes, "custom"), components, False
+
+
 def savings_analysis(tensors, mode="auto", components=(), patterns="", *, origin=None, source=""):
     """Compare actual Repack selections using only validated tensor header spans."""
     groups = defaultdict(list)
@@ -237,11 +296,15 @@ def savings_analysis(tensors, mode="auto", components=(), patterns="", *, origin
             "saved_bytes": saved, "selected": next(label for label, value in columns.items() if value == mode)}
 
 
-def savings_table(tensors, mode="auto", components=(), patterns="", *, origin=None, source=""):
+def savings_table(tensors, mode="auto", components=(), patterns="", *, origin=None, source="", modes=None):
     """Render a compact local comparison of Repack payloads."""
     analysis = savings_analysis(tensors, mode, components, patterns, origin=origin, source=source)
     family = analysis["family"]
     columns = analysis["saved_bytes"]
+    if modes is not None:
+        for label, preset in (("Text + image", "multimodal"), ("Text only", "text_only")):
+            if preset not in modes and preset != mode:
+                del columns[label]
     total = analysis["source_bytes"]
     savings = list(columns.values())
     selected = columns[analysis["selected"]]
@@ -259,7 +322,8 @@ def savings_table(tensors, mode="auto", components=(), patterns="", *, origin=No
     lines = [f"**Component estimate · {family or 'Unclassified source'}**", "",
              row("Retained", ["Source", *columns]), row("---", ["---:"] * (len(columns) + 1))]
     for group, values in analysis["retained_bytes"].items():
-        lines.append(row(group.replace("_", " "), ["N/A" if v is None else amount(v) for v in values.values()]))
+        cells = [values["Source"], *(values[label] for label in columns)]
+        lines.append(row(group.replace("_", " "), ["N/A" if v is None else amount(v) for v in cells]))
     lines.append(row("**Total**", [amount(total)] + ["N/A" if n is None else amount(total - n) for n in savings]))
     lines.append(row("**Saved**", ["-"] + ["N/A" if n is None else amount(n) for n in savings]))
     lines.extend(["", "Source tensor data before conversion. Quantization, layout changes and file headers can change output size."])

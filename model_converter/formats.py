@@ -37,7 +37,7 @@ def resolve_convrot_group(width, group_size=256, dynamic=False):
     return next((size for size in choices if size >= group_size and width % size == 0), None)
 
 
-def quantization_config(format, convrot_group_size=256):
+def quantization_config(format, convrot_group_size=256, quant_group=16):
     """Build a per-module configuration for the target loader."""
     if format not in FORMATS:
         raise ValueError(f"Unsupported quantization format: {format}")
@@ -50,7 +50,7 @@ def quantization_config(format, convrot_group_size=256):
     if format == "int8_convrot":
         config["convrot"] = True
     if format in GROUPED_INT8_BITS:
-        config["group_size"] = 16
+        config["group_size"] = quant_group
     if format == "convrot_w4a4":
         config["linear_dtype"] = "int4"
     return config
@@ -63,7 +63,7 @@ def export_engine(format):
     return "kitchen-eager" if format in MICROSCALED_FORMATS else "kitchen-dispatch"
 
 
-def storage_contract(format, shape, group_scale_dtype="F32"):
+def storage_contract(format, shape, group_scale_dtype="F32", quant_group=16):
     """Map weight suffixes to canonical safetensors dtype and storage shape."""
     n, k = shape
     if format in MICROSCALED_FORMATS:
@@ -79,10 +79,12 @@ def storage_contract(format, shape, group_scale_dtype="F32"):
             result["_scale_2"] = {"dtype": "F32", "shape": []}
         return result
     if format in GROUPED_INT8_BITS:
+        if quant_group not in (16, 32, 64) or k % quant_group:
+            raise ValueError("Invalid grouped weight size")
         if group_scale_dtype not in ("F32", "F8_E4M3"):
             raise ValueError("Grouped scale dtype must be F32 or F8_E4M3")
         result = {"": {"dtype": "I8", "shape": [n, k * GROUPED_INT8_BITS[format] // 8]},
-                  "_s_rel": {"dtype": group_scale_dtype, "shape": [n, k // 16]},
+                  "_s_rel": {"dtype": group_scale_dtype, "shape": [n, k // quant_group]},
                   "_s_channel": {"dtype": "F32", "shape": [n]}}
         if format == "w3a8_int8":
             result["_codebook"] = {"dtype": "F32", "shape": [8]}
@@ -97,7 +99,7 @@ def storage_contract(format, shape, group_scale_dtype="F32"):
             "_scale": {"dtype": "F32", "shape": [n, 1] if format == "int8_convrot" else []}}
 
 
-def payload_bytes(format, shape, group_scale_dtype="F32"):
+def payload_bytes(format, shape, group_scale_dtype="F32", quant_group=16):
     """Estimate the bytes occupied by a format's canonical tensors."""
     return sum(math.prod(spec["shape"]) * (4 if spec["dtype"] == "F32" else 1)
-               for spec in storage_contract(format, shape, group_scale_dtype).values())
+               for spec in storage_contract(format, shape, group_scale_dtype, quant_group).values())

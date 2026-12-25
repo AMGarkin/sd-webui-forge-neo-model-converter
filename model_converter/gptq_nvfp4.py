@@ -41,12 +41,12 @@ def quantize_gptq(weight, balanced, name, calibration, evaluation):
 
 @torch.inference_mode()
 def quantize_gptq_rows(read_rows, shape, balanced, name, calibration, device, *,
-                       evaluation=None, checkpoint=noop, progress=noop):
+                       evaluation=None, checkpoint=noop, progress=noop, damping=.01):
     """Use fixed Balanced scales and audit the final codes on calibration inputs."""
     rows, width = shape
     for samples in ((calibration,) if evaluation is None else (calibration, evaluation)):
         validate_samples(samples, width, name)
-    factor = _inverse_factor(calibration, device, checkpoint)
+    factor = _inverse_factor(calibration, device, checkpoint, damping=damping)
     packed = balanced[name].clone()
     result = {**balanced, name: packed}
     tile_rows = max(128, ROW_TILE_ELEMENTS // width // 128 * 128)

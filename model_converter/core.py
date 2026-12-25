@@ -1,7 +1,7 @@
 """Deterministic plans and strict conversion without host imports."""
 
 from . import noop
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from collections import Counter
 import json
 import math
@@ -17,7 +17,7 @@ from .backend import (FORMATS, capabilities, quantize_tiled, quantize_nvfp4_tile
 from .removal import filter_components, savings_analysis
 from .io import inspect, file_identity, read_header, StreamWriter, TensorReader, SIZES
 from .formats import PRECISION_DTYPES, UNQUANTIZED_FORMATS
-from . import compact
+from . import compact, mixed
 from .layouts import inspect_canonical, CanonicalReader, input_files
 from .profile_detection import IDEOGRAM_46_SIGNATURE, IDEOGRAM_FINAL_PROBE, KANDINSKY_FF_PROBE
 from .profiles import select_profile, resolve_detected_profile, universal_selection, dimension_anchor, qwen3vl_identity, ministral_identity, PROFILES
@@ -72,9 +72,25 @@ class Request:
     removal_mode: str = "auto"
     remove_components: tuple = ()
     remove_patterns: str = ""
+    quant_group: int = 16
+    vision_format: str = "repack"
+    gptq_damping: float = .01
+    allocation_percent: float | None = None
 
     def __post_init__(self):
         """Normalize request fields and validate conversion settings."""
+        if self.allocation_percent is not None:
+            if type(self.allocation_percent) not in (int, float) or not 0 <= self.allocation_percent <= 100:
+                raise ValueError("Adaptive precision budget must be between 0 and 100 percent")
+            if self.optimization_mode != "gptq" or self.format != "asym_w4a8_int8" or not self.calibration:
+                raise ValueError("Adaptive precision requires W4A8 ConvRot and GPTQ with captured activations.")
+            if (self.profile in mixed.MAPS or self.use_profile_formats or self.dynamic_convrot
+                    or self.convrot_group_size != 256 or self.removal_mode in ("split", "vision")):
+                raise ValueError("Use a regular profile without format overrides and fixed ConvRot 256 for adaptive precision.")
+        if type(self.gptq_damping) not in (int, float) or not 0 < self.gptq_damping <= 1:
+            raise ValueError("GPTQ damping must be a fraction above 0 and at most 1")
+        if type(self.quant_group) is not int or self.quant_group not in (16, 32, 64):
+            raise ValueError("Weight group must be 16, 32 or 64")
         self.source = clean_path(self.source)
         self.output = clean_path(self.output)
         self.calibration = clean_path(self.calibration)
@@ -103,14 +119,26 @@ def plan(request, probe=True, emit=noop, cancelled=noop):
         from .huggingface import Acquisition
         with Acquisition(request, emit, cancelled) as acquisition:
             prepared = acquisition.prepare(download=False)
-            return prepared if isinstance(prepared, dict) else _plan_local(prepared, probe=probe)
+            return prepared if isinstance(prepared, dict) else _plan_local(prepared, probe=probe, emit=emit, cancelled=cancelled)
     from .huggingface import local_lease
     with local_lease(request.source):
-        return _plan_local(request, probe=probe)
+        return _plan_local(request, probe=probe, emit=emit, cancelled=cancelled)
 
 
-def _plan_local(request, probe=True, identities=None):
+def _plan_local(request, probe=True, identities=None, emit=noop, cancelled=noop):
     """Inspect local tensors and resolve the complete export plan."""
+    if request.removal_mode == "split":
+        text, vision = _split_requests(request)
+        patch = _plan_local(vision, probe, identities)
+        result = _plan_local(text, probe, identities)
+        if (not result["removal"] or not any(k.startswith(("visual.", "model.visual."))
+                                         for k in result["removal"]["names"])):
+            raise ValueError("Split requires a complete MOSS text and vision encoder")
+        result["request"]["removal_mode"] = "split"
+        result["vision_patch"] = patch
+        result["estimated_payload_bytes"] += patch["estimated_payload_bytes"]
+        result["policy_warnings"].append(f"Separate MOSS Vision Patch: {vision.output} ({vision.format})")
+        return result
     request = Request(**asdict(request))
     request.source, request.output = absolute_paths(request.source, request.output)
     requested_device = request.device
@@ -153,6 +181,12 @@ def _plan_local(request, probe=True, identities=None):
             request.precision_policy = "uniform"
         if unquantized:
             request.layer_rules = ""
+    if request.removal_mode == "vision":
+        if request.format not in ("original", "repack", "bf16", "fp16", "int8_convrot"):
+            raise ValueError("MOSS Vision Patch supports Repack, Original, BF16, FP16 or INT8 ConvRot")
+        request.profile = "universal"
+    if unquantized and request.profile in mixed.MAPS:
+        request.profile = "universal"
     native = request.profile in PROFILES or request.profile == compact.PROFILE
     if native:
         select_profile(tensors, request.profile)  # Signature validation, not a projection allowlist.
@@ -166,10 +200,20 @@ def _plan_local(request, probe=True, identities=None):
         raise ValueError("Selected weights require omitted shards. Reopen the Hugging Face source to download them.")
     references = ReferenceProtection(request.profile, tensors, request.pruned_protection,
                                      request.protect_model, request.use_profile_formats)
+    if references.compact and request.use_profile_formats and request.quant_group != 16:
+        raise ValueError("MiniMax Compact requires weight group 16")
     if references.compact and request.use_profile_formats and (request.convrot_group_size != 256 or request.dynamic_convrot):
         raise ValueError("MiniMax Compact requires fixed ConvRot group 256; disable Dynamic and select 256")
+    if references.mixed and (request.dynamic_convrot or request.convrot_group_size != 256):
+        raise ValueError("Mixed profiles require fixed ConvRot 256")
     catalog = references.star
-    entries, estimate, precision = _plan_layers(request, tensors, references, native)
+    legacy_adapter = False
+    if request.optimization_mode == "gptq" and "llm_adapter.embed.weight" in tensors and "blocks.0.mlp.layer1.weight" in tensors:
+        captured, meta = read_header(request.calibration)
+        capture = json.loads(meta.get("calibration_examples", "{}"))
+        legacy_adapter = (capture.get("target") == "diffusion" and "anima_adapter" not in capture
+                          and not any(name.startswith("llm_adapter.") for name in captured))
+    entries, estimate, precision = _plan_layers(request, tensors, references, native, legacy_adapter)
     if request.format == "repack":
         def payload_order(e):
             """Sort raw copies by source file and ascending byte offset."""
@@ -181,7 +225,7 @@ def _plan_local(request, probe=True, identities=None):
     if references.extra_enabled:
         baseline = ReferenceProtection(request.profile, tensors, False, request.protect_model, request.use_profile_formats)
         try:
-            baseline_entries, _, _ = _plan_layers(request, tensors, baseline, native)
+            baseline_entries, _, _ = _plan_layers(request, tensors, baseline, native, legacy_adapter)
             extra["additional_preserved_weights"] = sum(current["action"] == "preserve" and previous["action"] == "quantize"
                 for current, previous in zip(entries, baseline_entries))
         except ValueError as error:
@@ -189,21 +233,29 @@ def _plan_local(request, probe=True, identities=None):
             extra["comparison_note"] = str(error)
     if not unquantized and not any(e["action"] == "quantize" for e in entries):
         raise ValueError("No eligible linear weights for this policy and format. The profile or advanced rules may preserve all candidates. Convolutional weights (common in VAE/vae_approx), lookup tables, small matrices and incompatible rotation widths are preserved. Try the optional preview or another format; this converter does not quantize convolutions.")
+    allocation = None
+    if request.allocation_percent is not None:
+        from .allocation import allocate
+        estimate, allocation = allocate(request, entries, estimate, references, emit, cancelled)
     format_counts = {format: sum(e["action"] == "quantize" and e["format"] == format for e in entries)
                      for format in FORMATS if any(e["format"] == format for e in entries)}
     convrot_groups = {fmt: sorted({e["convrot_group_size"] for e in entries
                                   if e["action"] == "quantize" and e["format"] == fmt})
                       for fmt in format_counts if fmt in ROTATED_FORMATS}
     group_scale_dtypes = {e["format"]: e["group_scale_dtype"] for e in entries if e.get("group_scale_dtype")}
+    quant_groups = {e["format"]: e["quant_group"] for e in entries if e.get("quant_group")}
     optimization = optimization_settings(request, format_counts, probe)
     if request.optimization_mode == "gptq":
         from .calibration import inspect_activations
         _, digest = inspect_activations(request.calibration, entries)
         widths = [e["shape"][1] for e in entries if e["action"] == "quantize"]
         optimization["source_sha256"] = digest
+        _, metadata = read_header(request.calibration)
+        if "calibration_examples" in metadata:
+            optimization["capture"] = json.loads(metadata["calibration_examples"])
         optimization["largest_covariance_bytes"] = 4 * max(widths) ** 2
     availability = capabilities(request.device, formats=tuple(format_counts), convrot_groups=convrot_groups,
-                                group_scale_dtypes=group_scale_dtypes) if probe and format_counts else {}
+                                group_scale_dtypes=group_scale_dtypes, quant_groups=quant_groups) if probe and format_counts else {}
     for format, capability in availability.items():
         if not capability["available"]:
             raise ValueError(f"{format}: {capability['reason']}")
@@ -220,7 +272,7 @@ def _plan_local(request, probe=True, identities=None):
 
                     options = {**optimization, "steps": 1, "early_stop": False}
                     quantize_optimized(sample_rows, sample.shape, "probe.weight", fmt, request.device, options,
-                                       group=group, group_scale_dtype=group_scale_dtypes.get(fmt, "F32"),
+                                       group=group, quant_group=quant_groups.get(fmt, 16), group_scale_dtype=group_scale_dtypes.get(fmt, "F32"),
                                        calibration=sample if request.optimization_mode == "gptq" else None)
                 except Exception as error:
                     raise ValueError(f"{request.optimization_mode.title()} {fmt} API probe failed: {error}") from error
@@ -232,6 +284,20 @@ def _plan_local(request, probe=True, identities=None):
         policy_notes.insert(0, "No known standalone model profile matched; using Universal selection.")
     policy_notes.extend(references.notes(tensors))
     policy_warnings = precision.notes() + references.warnings(tensors)
+    if allocation:
+        policy_warnings.append(f"Adaptive precision used {estimate / 2**30:.3f} GiB of "
+                               f"{allocation['budget_bytes'] / 2**30:.3f} GiB payload budget. "
+                               f"Denoiser sensitivity measured for {allocation['denoiser_probes']}/{allocation['eligible']} "
+                               "projections. Others use sampled layer output error only.")
+    kept_adapter = sum(e["reason"] == "Legacy Anima capture without adapter inputs" for e in entries)
+    if kept_adapter:
+        policy_warnings.append(f"Kept {kept_adapter} Anima llm_adapter matrices in source precision. "
+                               "Capture activations again to include them in GPTQ.")
+    if references.mixed:
+        policy_warnings.append(mixed.DESCRIPTION + " Pinned scale groups override the manual weight group setting.")
+        deviations = sum(e["name"] in references.mixed and e["format"] != references.mixed[e["name"]] for e in entries)
+        if deviations:
+            policy_warnings.append(f"{deviations} mapped assignments changed by protections or precision rules.")
     if references.compact and not unquantized:
         policy_warnings.append("Compact uses this converter's symmetric grids, not the author's activation-learned codebook/weights. Enabled profile format overrides use compact FP8 group scales. Generation quality is not reproduced by matching size or precision assignments.")
         if not request.use_profile_formats:
@@ -301,6 +367,7 @@ def _plan_local(request, probe=True, identities=None):
                                    "counts": dict(sorted(Counter(str(e["convrot_group_size"]) for e in entries
                                        if e["action"] == "quantize" and e["format"] in ROTATED_FORMATS).items()))},
             "precision_selection": precision.details(), "format_counts": format_counts, "group_scale_dtypes": group_scale_dtypes,
+            "allocation": allocation,
             "profile_reference": references.star_details(tensors),
             "protection_selection": references.details(tensors),
             "policy_notes": policy_notes, "policy_warnings": policy_warnings,
@@ -325,7 +392,7 @@ def _plan_local(request, probe=True, identities=None):
             "versions": versions()}
 
 
-def _plan_layers(request, tensors, references, native):
+def _plan_layers(request, tensors, references, native, legacy_adapter=False):
     """Select an action, storage format, and estimated size for each tensor."""
     precision = PrecisionPolicy(request, tensors)
     row_anchors = {KANDINSKY_FF_PROBE}
@@ -349,10 +416,14 @@ def _plan_layers(request, tensors, references, native):
         layer_format = request.format
         group_size = None
         embedding = bool(references.qwen and name == "model.language_model.embed_tokens.weight")
+        embedding |= name in references.mixed and name.endswith("embed_tokens.weight")
         selected, reason = universal_selection(name, spec, "float8_e4m3fn",
                                                 minimum_dimension=(8 if native else 64) if request.protect_layers else 1,
                                                 protect_general=request.protect_general and not references.internal_projection(name),
                                                 protect_lookup=request.protect_layers and not embedding)
+        if request.removal_mode == "vision":
+            selected = name.startswith(("visual.blocks.", "visual.merger.")) and name.endswith(".weight") and len(shape) == 2
+            reason = "MOSS vision projection" if selected else "Keep vision auxiliary tensor"
         protections = references.protection(name)
         if protections:
             selected, reason = False, protections[0]
@@ -372,10 +443,18 @@ def _plan_layers(request, tensors, references, native):
                 selected = False
                 precision.block_assignment()
                 reason = protections[0]
+        if selected and legacy_adapter and name.startswith("llm_adapter."):
+            selected = False
+            precision.block_assignment()
+            reason = "Legacy Anima capture without adapter inputs"
+        if selected and request.removal_mode == "vision" and layer_format != "int8_convrot":
+            raise ValueError("MOSS vision projections require INT8 ConvRot or explicit preservation")
         if selected and embedding and layer_format != "int8_convrot":
             raise ValueError("Qwen embedding overrides require INT8 ConvRot or explicit preservation")
         if selected and layer_format in ROTATED_FORMATS:
             group_size = resolve_convrot_group(shape[1], request.convrot_group_size, request.dynamic_convrot) if layer_format in ADJUSTABLE_ROTATED_FORMATS else resolve_convrot_group(shape[1])
+            if request.removal_mode == "vision" and layer_format == "int8_convrot":
+                group_size = next(g for g in (256, 64, 16) if shape[1] % g == 0)
             if references.qwen and layer_format == "int8_convrot" and (embedding or name == "lm_head.weight" or name.startswith("model.visual.")):
                 group_size = next((g for g in (256, 64, 16) if shape[1] % g == 0), None)
             group_label = (f"dynamic minimum {request.convrot_group_size} (maximum 1024)" if request.dynamic_convrot
@@ -403,17 +482,19 @@ def _plan_layers(request, tensors, references, native):
             precision.block_assignment()
             reason = f"Preserve matrix whose input width is not divisible by packing group {packing} for {layer_format}"
         size = spec["data_offsets"][1] - spec["data_offsets"][0]
+        quant_group = mixed.group_size(request.profile, layer_format, request.quant_group) if selected and layer_format in GROUPED_INT8_BITS else 16
         group_scale_dtype = None
         if selected and layer_format in GROUPED_INT8_BITS:
-            group_scale_dtype = "F8_E4M3" if references.compact and request.use_profile_formats else "F32"
+            group_scale_dtype = "F8_E4M3" if (references.compact or references.mixed) and request.use_profile_formats else "F32"
         if selected:
-            size = payload_bytes(layer_format, shape, group_scale_dtype or "F32")
-            size += len(json.dumps(quantization_config(layer_format, group_size or 256), sort_keys=True).encode("utf-8"))
+            size = payload_bytes(layer_format, shape, group_scale_dtype or "F32", quant_group)
+            size += len(json.dumps(quantization_config(layer_format, group_size or 256, quant_group), sort_keys=True).encode("utf-8"))
         estimate += size
         if not selected and not protections:
             protections = [reason]
         entries.append({"name": name, **spec, "action": "quantize" if selected else "preserve", "reason": reason,
                         "format": layer_format if selected else None, "protections": protections,
+                        "quant_group": quant_group if group_scale_dtype else None,
                         "group_scale_dtype": group_scale_dtype,
                         "convrot_group_size": group_size if selected else None})
     return entries, estimate, precision
@@ -482,9 +563,9 @@ def validate_output(path, conversion_plan, *, cancelled=noop, emit=noop):
                 raise ValueError("Configuration must be a uint8 vector")
             config = json.loads(bytes(config_tensor.tolist()).decode("utf-8"))
             format = entry.get("format", conversion_plan["request"]["format"])
-            if config != quantization_config(format, entry.get("convrot_group_size") or 256):
+            if config != quantization_config(format, entry.get("convrot_group_size") or 256, entry.get("quant_group") or 16):
                 raise ValueError(f"Configuration mismatch: {config_key}")
-            for suffix, spec in storage_contract(format, shape, entry.get("group_scale_dtype") or "F32").items():
+            for suffix, spec in storage_contract(format, shape, entry.get("group_scale_dtype") or "F32", entry.get("quant_group") or 16).items():
                 key = name + suffix
                 expected.add(key)
                 if header.get(key, {}).get("shape") != spec["shape"] or header.get(key, {}).get("dtype") != spec["dtype"]:
@@ -544,16 +625,70 @@ def convert(request, emit=noop, cancelled=noop, work_dir=None):
         return _convert_local(request, emit, cancelled, work_dir)
 
 
+def _split_requests(request):
+    """Derive two independent conversions sharing one acquired source."""
+    output = Path(request.output).resolve()
+    patch = output.with_name(output.stem + "-vision.safetensors")
+    vision = replace(request, output=str(patch), removal_mode="vision", profile="universal",
+                     format=request.vision_format, optimization_mode="standard", calibration="",
+                     precision_policy="uniform", layer_rules="", preserve_patterns="", keep_first_blocks=0,
+                     keep_last_blocks=0, dynamic_convrot=False, convrot_group_size=256, save_report=False)
+    return replace(request, removal_mode="text_only"), vision
+
+
+def _convert_split(request, emit, cancelled, work_dir, defer_report):
+    """Validate both outputs privately before publishing either without replacement."""
+    identities = {}
+    preview = _plan_local(request, probe=False, identities=identities)
+    text, vision = _split_requests(request)
+    parent = Path(text.output).resolve().parent
+    with tempfile.TemporaryDirectory(dir=work_dir or parent, prefix=".split-") as directory:
+        reports = []
+        paths = []
+        for index, part in enumerate((vision, text)):
+            def progress(event):
+                """Keep progress monotonic across the two passes."""
+                if event.get("event") == "progress":
+                    event = {**event, "fraction": (index + event["fraction"]) / 2}
+                emit(event)
+
+            _check_sources(identities, identities)
+            staged = Path(directory) / Path(part.output).name
+            report = _convert_local(replace(part, output=str(staged)), progress, cancelled, defer_report=True)
+            report["plan"]["request"]["output"] = str(Path(part.output).resolve())
+            reports.append(report)
+            paths.append((staged, Path(part.output).resolve()))
+        _check_sources(identities, identities)
+        cancelled()
+        os.link(*paths[0])
+        try:
+            os.link(*paths[1])
+        except OSError as error:
+            raise OSError(f"Vision patch saved at {vision.output}, text publication failed: {error}") from error
+    patch, report = reports
+    report["plan"]["request"]["removal_mode"] = "split"
+    report["plan"]["estimated_payload_bytes"] = preview["estimated_payload_bytes"]
+    report["vision_patch"] = patch
+    report["plan"]["policy_warnings"].append(preview["policy_warnings"][-1])
+    report["output_bytes"] += patch["output_bytes"]
+    report["elapsed_seconds"] += patch["elapsed_seconds"]
+    if request.save_report and not defer_report:
+        _save_report(report, work_dir, emit)
+    return report
+
+
 def _convert_local(request, emit=noop, cancelled=noop, work_dir=None, defer_report=False):
     """Run a local conversion from canonical rows through validated publication."""
     import torch
     if not request.allow_experimental:
         raise ValueError("Explicit experimental opt-in required until whole-model validation is recorded")
+    if request.removal_mode == "split":
+        return _convert_split(request, emit, cancelled, work_dir, defer_report)
     started = time.monotonic()
     request = Request(**asdict(request))
     emit({"event": "progress", "phase": "Checking model and available formats", "fraction": 0})
     source_stats = {}
-    conversion_plan = _plan_local(request, identities=source_stats)
+    conversion_plan = _plan_local(request, identities=source_stats, emit=emit, cancelled=cancelled)
     _check_sources(source_stats, source_stats)
     request = Request(**conversion_plan["request"])
     emit({"event": "progress", "phase": f"Using {request.device.upper()} · {conversion_plan['policy_selection']['label']}", "fraction": 0})
@@ -642,7 +777,7 @@ def _convert_local(request, emit=noop, cancelled=noop, work_dir=None, defer_repo
                         read_rows, entry["shape"], entry["name"], layer_format, request.device,
                         conversion_plan["optimization_selection"], checkpoint,
                         group=entry.get("convrot_group_size") or 256, progress=optimization_progress,
-                        group_scale_dtype=entry.get("group_scale_dtype") or "F32",
+                        quant_group=entry.get("quant_group") or 16, group_scale_dtype=entry.get("group_scale_dtype") or "F32",
                         calibration=samples,
                         observe=report_optimization)
                     del samples
@@ -659,7 +794,7 @@ def _convert_local(request, emit=noop, cancelled=noop, work_dir=None, defer_repo
                         read_rows,
                         entry["shape"], entry["name"], layer_format, request.device, checkpoint,
                         convrot_group_size=entry.get("convrot_group_size") or 256,
-                        group_scale_dtype=entry.get("group_scale_dtype") or "F32")
+                        quant_group=entry.get("quant_group") or 16, group_scale_dtype=entry.get("group_scale_dtype") or "F32")
                 if request.format == "repack":
                     stage = "write"
                     entry["sha256"] = writer.copy_raw(entry, source_stats, cancelled)

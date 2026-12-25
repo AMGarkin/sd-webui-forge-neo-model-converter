@@ -266,6 +266,8 @@ def report_summary(report):
     for key in ("policy_selection", "format_counts", "estimated_payload_bytes"):
         if key in plan:
             preview[key] = plan[key]
+    if patch := report.get("vision_patch"):
+        preview["vision_patch"] = report_summary(patch)
     if plan.get("repack_comparison"):
         preview["repack_comparison"] = plan["repack_comparison"]
     if plan.get("removal"):
@@ -306,7 +308,7 @@ def summary(snapshot):
                             f"{counts['preserve']} tensors already in target dtype or non-floating retained; no quantization. ")
             message = (f"Saved: {report['plan']['request']['output']}\n"
                        f"{activity}"
-                       f"Size: {report['output_bytes'] / 1024**3:.2f} GiB. "
+                       f"{'Combined size' if report.get('vision_patch') else 'Size'}: {report['output_bytes'] / 1024**3:.2f} GiB. "
                        f"Device: {report['plan']['request']['device'].upper()}.")
         else:
             selected = sum(e["action"] == "quantize" for e in report.get("layers", []))
@@ -321,6 +323,10 @@ def summary(snapshot):
                 message = (f"Preview ready: {cast} tensors to cast to {report['request']['format'].upper()}; "
                            f"{len(report.get('layers', [])) - cast} tensors retained. No quantization. Nothing has been written.")
     conversion_plan = report.get("plan", report)
+    if patch := report.get("vision_patch"):
+        patch_plan = patch.get("plan", patch)
+        message += (f"\nVision Patch ({patch_plan['request']['format']}): {patch_plan['request']['output']}"
+                    f" ({patch.get('output_bytes', patch_plan['estimated_payload_bytes']) / 1024**3:.3f} GiB).")
     if (removal := conversion_plan.get("removal")) and removal["count"]:
         groups = ", ".join(removal["components"] + (["custom patterns"] if removal["patterns"] else []))
         message += (f"\nExcluded: {removal['count']} tensors ({groups}), {removal['payload_bytes']:,} bytes "

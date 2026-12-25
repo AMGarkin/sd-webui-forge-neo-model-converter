@@ -70,18 +70,18 @@ def quantize_nvfp4_tiled(read_rows, shape, name, device, checkpoint=noop,
             name + "_scale_2": scale.cpu(), name.removesuffix("weight") + "comfy_quant": config}, squared_error / (n * k)
 
 
-def quantize(weight, name, format, device, checkpoint=noop, convrot_group_size=256, group_scale_dtype="F32"):
+def quantize(weight, name, format, device, checkpoint=noop, convrot_group_size=256, group_scale_dtype="F32", quant_group=16):
     """Quantize one weight and serialize its canonical tensors."""
     import comfy_kitchen as ck
     resolve_convrot_group(1024, convrot_group_size)
     if format not in ADJUSTABLE_ROTATED_FORMATS and convrot_group_size != 256:
         raise ValueError(f"{format} does not support adjustable ConvRot groups in the target CUDA loader")
     with ck.use_backend("eager") if format in MICROSCALED_FORMATS else nullcontext():
-        return _quantize(weight, name, format, device, checkpoint, convrot_group_size, group_scale_dtype)
+        return _quantize(weight, name, format, device, checkpoint, convrot_group_size, group_scale_dtype, quant_group=quant_group)
 
 
 def quantize_tiled(read_rows, shape, name, format, device, checkpoint=noop,
-                   convrot_group_size=256, group_scale_dtype="F32", tile_elements=STANDARD_TILE_ELEMENTS):
+                   convrot_group_size=256, group_scale_dtype="F32", tile_elements=STANDARD_TILE_ELEMENTS, quant_group=16):
     """Quantize row tiles while keeping only the packed layer and one working tile in memory."""
     import comfy_kitchen as ck
     import torch
@@ -95,7 +95,7 @@ def quantize_tiled(read_rows, shape, name, format, device, checkpoint=noop,
     alignment = 128 if format == "mxfp8" else 1
     rows = max(alignment, tile_elements // k // alignment * alignment)
     if n <= rows:
-        return quantize(read_rows(0, n), name, format, device, checkpoint, convrot_group_size, group_scale_dtype)
+        return quantize(read_rows(0, n), name, format, device, checkpoint, convrot_group_size, group_scale_dtype, quant_group=quant_group)
 
     scale = None
     if format.startswith("float8_") or format == "int8_tensorwise":
@@ -112,7 +112,7 @@ def quantize_tiled(read_rows, shape, name, format, device, checkpoint=noop,
         _, _, params = quantize_layout(sample, format)
         scale = params.scale
 
-    specs = storage_contract(format, shape, group_scale_dtype)
+    specs = storage_contract(format, shape, group_scale_dtype, quant_group=quant_group)
     config_key = name.removesuffix("weight") + "comfy_quant"
     output = {}
     squared_error = 0.
@@ -121,14 +121,14 @@ def quantize_tiled(read_rows, shape, name, format, device, checkpoint=noop,
             stop = min(start + rows, n)
             checkpoint(f"Quantize {format}, rows {start}:{stop}")
             state, mse = _quantize(read_rows(start, stop), name, format, device, checkpoint,
-                                   convrot_group_size, group_scale_dtype, scale)
+                                   convrot_group_size, group_scale_dtype, scale, quant_group)
             squared_error += mse * (stop - start) * k
             config = state.pop(config_key)
             if set(state) != {name + suffix for suffix in specs}:
                 raise ValueError("Tiled Kitchen serialization has missing or unexpected fields")
             if not start:
                 output[config_key] = config
-            tile_specs = storage_contract(format, (stop - start, k), group_scale_dtype)
+            tile_specs = storage_contract(format, (stop - start, k), group_scale_dtype, quant_group=quant_group)
             for suffix, spec in specs.items():
                 key = name + suffix
                 value = state[key].cpu()
@@ -148,7 +148,7 @@ def quantize_tiled(read_rows, shape, name, format, device, checkpoint=noop,
     return output, squared_error / (n * k)
 
 
-def _quantize(weight, name, format, device, checkpoint, convrot_group_size, group_scale_dtype, scale=None):
+def _quantize(weight, name, format, device, checkpoint, convrot_group_size, group_scale_dtype, scale=None, quant_group=16):
     """Encode and measure one matrix or a row tile with an optional shared scale."""
     import torch
     from comfy_kitchen.tensor import QuantizedTensor
@@ -157,9 +157,9 @@ def _quantize(weight, name, format, device, checkpoint, convrot_group_size, grou
     weight = weight.to(device=device, dtype=torch.float32)
     if not torch.isfinite(weight).all():
         raise ValueError(f"Non-finite source weight: {name}")
-    config = quantization_config(format, convrot_group_size)
+    config = quantization_config(format, convrot_group_size, quant_group)
     checkpoint("Kitchen quantization")
-    layout, qdata, params = quantize_layout(weight, format, convrot_group_size, scale, group_scale_dtype)
+    layout, qdata, params = quantize_layout(weight, format, convrot_group_size, scale, group_scale_dtype, quant_group=quant_group)
     quant = QuantizedTensor(qdata, layout.__name__, params)
     checkpoint("Serialize quantized tensors")
     result = quant.state_dict(name)
@@ -182,7 +182,7 @@ def _quantize(weight, name, format, device, checkpoint, convrot_group_size, grou
     return result, error
 
 
-def quantize_layout(weight, format, convrot_group_size=256, scale=None, group_scale_dtype="F32"):
+def quantize_layout(weight, format, convrot_group_size=256, scale=None, group_scale_dtype="F32", quant_group=16):
     """Share exact base settings with optimized candidates through Kitchen layouts."""
     import torch
     from comfy_kitchen.tensor.base import get_layout_class
@@ -201,7 +201,7 @@ def quantize_layout(weight, format, convrot_group_size=256, scale=None, group_sc
         if group_scale_dtype not in ("F32", "F8_E4M3"):
             raise ValueError("Grouped scale dtype must be F32 or F8_E4M3")
         layout_name = "AsymW4A8Int8Layout"
-        kwargs = dict(group_size=16, convrot_groupsize=256, symmetric=True,
+        kwargs = dict(group_size=quant_group, convrot_groupsize=256, symmetric=True,
                       bits=GROUPED_INT8_BITS[format], codebook=format == "w3a8_int8",
                       scale_dtype=torch.float8_e4m3fn if group_scale_dtype == "F8_E4M3" else torch.float32,
                       stochastic_rounding=0, scale_search=False)
@@ -229,7 +229,7 @@ def quantize_layout(weight, format, convrot_group_size=256, scale=None, group_sc
     return layout, qdata, params
 
 
-def capabilities(device="cpu", formats=None, convrot_groups=None, group_scale_dtypes=None):
+def capabilities(device="cpu", formats=None, convrot_groups=None, group_scale_dtypes=None, quant_groups=None):
     """Probe the requested Kitchen formats and storage options on a device."""
     device = resolve_device(device)
     result = {}
@@ -242,10 +242,10 @@ def capabilities(device="cpu", formats=None, convrot_groups=None, group_scale_dt
                 sample = torch.linspace(-1, 1, 16 * width).reshape(16, width)
                 scale_dtype = (group_scale_dtypes or {}).get(format, "F32")
                 state, _ = quantize(sample, "probe.weight", format, device, convrot_group_size=group,
-                                    group_scale_dtype=scale_dtype)
-                if format in ("w3a8_int8", "w5a8_int8"):
+                                    group_scale_dtype=scale_dtype, quant_group=(quant_groups or {}).get(format, 16))
+                if format in GROUPED_INT8_BITS:
                     dtypes = {"I8": torch.int8, "F32": torch.float32, "F8_E4M3": torch.float8_e4m3fn}
-                    expected = storage_contract(format, sample.shape, scale_dtype)
+                    expected = storage_contract(format, sample.shape, scale_dtype, (quant_groups or {}).get(format, 16))
                     if set(state) != {"probe.comfy_quant", *("probe.weight" + suffix for suffix in expected)}:
                         raise ValueError("Kitchen serialization fields differ from the loader contract")
                     for suffix, spec in expected.items():

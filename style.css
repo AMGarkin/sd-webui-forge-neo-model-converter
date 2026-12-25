@@ -6,3 +6,16 @@
 #model_converter_progress > div > .prose.min {
     min-height: 0;
 }
+
+/* Allow policy names to wrap within the width Gradio sets for the popup. */
+#model_converter_policy ul.options {
+    min-width: 0;
+    white-space: normal;
+    overflow-x: hidden;
+    overflow-y: auto;
+}
+
+#model_converter_policy ul.options .inner-item {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
